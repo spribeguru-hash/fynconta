@@ -1,0 +1,9 @@
+{
+  "name": "fynconta",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "db:migrate": "python -m app.migrate upgrade",
+    "db:migrate:status": "python -m app.migrate status"
+  }
+}

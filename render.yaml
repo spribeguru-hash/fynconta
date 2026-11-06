@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: fynconta-api
+    runtime: python
+    plan: free
+    region: ohio
+    rootDir: .
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.migrate upgrade && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: FYNCONTA_BACKEND_TOKEN
+        sync: false
+      - key: PYTHON_VERSION
+        value: 3.12.10
+  - type: web
+    name: fynconta-dashboard
+    runtime: node
+    plan: free
+    region: ohio
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    startCommand: npm start -- --hostname 0.0.0.0 --port $PORT
+    autoDeploy: true
+    envVars:
+      - key: FYNCONTA_API_URL
+        value: https://fynconta-api.onrender.com
+      - key: FYNCONTA_BACKEND_TOKEN
+        sync: false
+      - key: FYNCONTA_USERNAME
+        sync: false
+      - key: FYNCONTA_PASSWORD
+        sync: false
+      - key: NODE_VERSION
+        value: 22.16.0
