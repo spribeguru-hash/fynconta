@@ -453,11 +453,22 @@ def reconcile_statement(statement_id: int, owner_id, date_tolerance_days: int = 
         movements = [dict(r) for r in cur.fetchall()]
         cur.execute("SELECT bank_movement_id,ledger_entry_id FROM fynconta.reconciliation_matches WHERE reconciliation_id=%s", (recon_id,))
         manual = {r["bank_movement_id"]: r["ledger_entry_id"] for r in cur.fetchall()}
+        # An already-posted bank adjustment must not be silently matched to an
+        # imported book row: that would count the same movement twice. Keep it
+        # visible as an exception until the posting is explicitly reversed.
+        cur.execute(
+            """SELECT DISTINCT d.bank_movement_id
+               FROM fynconta.accounting_documents d
+               JOIN fynconta.adjustment_proposals ap ON ap.id=d.proposal_id
+               WHERE ap.reconciliation_id=%s AND d.owner_id=%s AND d.status='posted'""",
+            (recon_id, owner_id),
+        )
+        already_posted_movements = {r["bank_movement_id"] for r in cur.fetchall()}
         used_ledger = set(manual.values())
         automatic = []
         tolerance = timedelta(days=date_tolerance_days)
         for movement in movements:
-            if movement["id"] in manual:
+            if movement["id"] in manual or movement["id"] in already_posted_movements:
                 continue
             signed_bank = (movement["credit_amount"] - movement["debit_amount"]).quantize(Decimal("0.01"))
             bank_date = movement["movement_date"]
@@ -575,6 +586,29 @@ def reconcile_statement(statement_id: int, owner_id, date_tolerance_days: int = 
                        FROM fynconta.adjustment_proposals ap LEFT JOIN fynconta.accounting_documents d ON d.proposal_id=ap.id
                        WHERE ap.reconciliation_id=%s ORDER BY ap.id""", (recon_id,))
         proposals = [dict(r) for r in cur.fetchall()]
+        cur.execute(
+            """SELECT bm.id AS bank_movement_id,bm.movement_date AS bank_date,bm.description AS bank_description,
+                      bm.document_reference AS bank_reference,bm.debit_amount,bm.credit_amount,
+                      le.entry_date AS book_date,le.description AS book_description,le.reference AS book_reference,
+                      le.signed_amount,rm.match_method,rm.confidence
+               FROM fynconta.reconciliation_matches rm
+               JOIN fynconta.bank_movements bm ON bm.id=rm.bank_movement_id
+               JOIN fynconta.ledger_entries le ON le.id=rm.ledger_entry_id
+               WHERE rm.reconciliation_id=%s
+               ORDER BY bm.movement_date,bm.line_number""",
+            (recon_id,),
+        )
+        matched_pairs = [
+            {
+                **dict(row),
+                **{
+                    key: value.isoformat() if isinstance(value, date) else float(value) if hasattr(value, "as_tuple") else value
+                    for key, value in row.items()
+                    if key in {"bank_date", "book_date", "debit_amount", "credit_amount", "signed_amount", "confidence"}
+                },
+            }
+            for row in cur.fetchall()
+        ]
 
         def compact(rows):
             return [{k: (float(v) if hasattr(v, "as_tuple") else v.isoformat() if isinstance(v, date) else v) for k, v in row.items() if k in {"id", "description", "reference", "signed_amount", "debit_amount", "credit_amount", "balance", "raw_date", "entry_date", "movement_date"}} for row in rows]
@@ -600,6 +634,7 @@ def reconcile_statement(statement_id: int, owner_id, date_tolerance_days: int = 
             "opening_balance_difference": float(opening_difference) if opening_difference is not None else None,
             "difference": float(difference) if difference is not None else None,
             "balance_checks": balance_checks,
+            "matched_pairs": matched_pairs,
             "unmatched_bank": compact(unmatched_bank),
             "unmatched_ledger": compact(unmatched_ledger),
             "adjustment_proposals": [{**p, "amount": _float(p["amount"])} for p in proposals],
@@ -620,6 +655,13 @@ def add_manual_match(reconciliation_id: int, bank_movement_id: int, ledger_entry
         bank_row = cur.fetchone()
         if not bank_row:
             raise ValueError("El movimiento bancario no pertenece a esta conciliación")
+        cur.execute(
+            """SELECT 1 FROM fynconta.accounting_documents
+               WHERE bank_movement_id=%s AND owner_id=%s AND status='posted' LIMIT 1""",
+            (bank_movement_id, owner_id),
+        )
+        if cur.fetchone():
+            raise ValueError("Este movimiento ya tiene un asiento contabilizado; reversa ese asiento antes de cruzarlo con otro registro contable")
         cur.execute(
             """SELECT le.signed_amount,le.entry_date,le.reference,le.description,li.account_number FROM fynconta.ledger_entries le
                JOIN fynconta.ledger_imports li ON li.id=le.import_id WHERE le.id=%s AND li.owner_id=%s""",
