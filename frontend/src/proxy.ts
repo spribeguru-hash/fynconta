@@ -14,4 +14,7 @@ export function proxy(request: NextRequest) {
   return NextResponse.redirect(new URL("/login", request.url));
 }
 
-export const config = { matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"] };
+// Public assets (including the locally hosted Jakarta Sans font) must bypass
+// the auth gate. Redirecting a font request to /login makes the browser parse
+// HTML as a font and triggers OTS "invalid sfntVersion" errors.
+export const config = { matcher: ["/((?!_next/static|_next/image|fonts/|favicon.ico).*)"] };
