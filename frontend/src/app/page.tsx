@@ -84,6 +84,7 @@ export default function Home() {
   const [ledgerClosing, setLedgerClosing] = useState("");
   const [accountingBusy, setAccountingBusy] = useState(false);
   const [accountingError, setAccountingError] = useState("");
+  const [accountingNotice, setAccountingNotice] = useState("");
   const [reconciliation, setReconciliation] = useState<ReconciliationResult | null>(null);
   const [manualSelections, setManualSelections] = useState<Record<number, string>>({});
   const [history, setHistory] = useState<StatementListItem[]>([]);
@@ -187,6 +188,44 @@ export default function Home() {
       setReconciliation(data as ReconciliationResult);
     } catch (cause) {
       setAccountingError(cause instanceof Error ? cause.message : "No se pudo completar la conciliación.");
+    } finally { setAccountingBusy(false); }
+  }
+
+  async function reconcileAll() {
+    const statementId = result?.persistence?.statement_id;
+    if (!statementId || !reconciliation) {
+      setAccountingError("Primero importa el CSV contable para poder cruzar ambos registros.");
+      return;
+    }
+    setAccountingBusy(true); setAccountingError(""); setAccountingNotice("");
+    try {
+      const response = await fetch(`/api/statements/${statementId}/reconcile?date_tolerance_days=3`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail ?? "No se pudo ejecutar el cruce.");
+      setReconciliation(data as ReconciliationResult);
+      setAccountingNotice(data.status === "reconciled"
+        ? "Conciliación completa: movimientos y saldos coinciden."
+        : `Cruce actualizado: ${data.matches} coincidencias; revisa los pendientes y las diferencias.`);
+    } catch (cause) {
+      setAccountingError(cause instanceof Error ? cause.message : "No se pudo ejecutar el cruce.");
+    } finally { setAccountingBusy(false); }
+  }
+
+  async function generatePendingEntries() {
+    const statementId = result?.persistence?.statement_id;
+    const eligible = reconciliation?.adjustment_proposals.filter((item) => item.status !== "posted" && item.status !== "rejected").length ?? 0;
+    if (!statementId || !reconciliation || eligible === 0) return;
+    if (!window.confirm(`Se intentarán generar hasta ${eligible} asientos para movimientos bancarios pendientes, usando las reglas PUC configuradas. ¿Continuar?`)) return;
+    setAccountingBusy(true); setAccountingError(""); setAccountingNotice("");
+    try {
+      const response = await fetch(`/api/accounting/statements/${statementId}/post-pending`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail ?? "No se pudieron generar los asientos.");
+      setReconciliation(data.reconciliation as ReconciliationResult);
+      const posting = data.posting as { generated: number; pending: number };
+      setAccountingNotice(`${posting.generated} asientos generados${posting.pending ? ` · ${posting.pending} requieren completar regla, cuenta, tercero o datos` : ""}.`);
+    } catch (cause) {
+      setAccountingError(cause instanceof Error ? cause.message : "No se pudieron generar los asientos.");
     } finally { setAccountingBusy(false); }
   }
 
@@ -355,6 +394,7 @@ export default function Home() {
               <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Saldo final contable</span><input value={ledgerClosing} onChange={(e) => setLedgerClosing(e.target.value)} placeholder="0,00" inputMode="decimal" className="h-10 w-full rounded-lg border border-[#e5eae6] px-3 text-[11px] outline-none focus:border-[#7ab49a]" /></label>
               <button onClick={() => void importAndReconcile()} disabled={accountingBusy || !ledgerFile || result.persistence?.status !== "saved"} className="flex h-10 items-center justify-center gap-2 rounded-lg bg-[#176b50] px-3.5 text-[10px] font-bold text-white transition hover:bg-[#12583f] disabled:cursor-not-allowed disabled:opacity-45">{accountingBusy ? <LoaderCircle size={13} className="animate-spin" /> : <ArrowRight size={13} />}{accountingBusy ? "Conciliando…" : "Importar y conciliar"}</button>
               {accountingError && <div className="md:col-span-2 xl:col-span-5 rounded-lg bg-[#fff3f1] px-3 py-2 text-[10px] font-medium text-[#b54137]">{accountingError}</div>}
+              {accountingNotice && <div className="md:col-span-2 xl:col-span-5 rounded-lg border border-[#dcebe2] bg-[#f3faf6] px-3 py-2 text-[10px] font-medium text-[#176b50]">{accountingNotice}</div>}
             </div>
             {reconciliation && <div className="border-t border-[#edf0ee] p-4">
               <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-[10px]">
@@ -363,6 +403,11 @@ export default function Home() {
                 <span><b className="text-[#25352c]">{reconciliation.unmatched_bank_count}</b> pendientes del banco</span>
                 <span><b className="text-[#25352c]">{reconciliation.unmatched_ledger_count}</b> pendientes contables</span>
                 <span>Diferencia de saldos: <b className={reconciliation.difference != null && Math.abs(reconciliation.difference) < 0.02 ? "text-[#176b50]" : "text-[#a45a53]"}>{money(reconciliation.difference)}</b></span>
+              </div>
+              <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-[#e9edeb] bg-white p-3">
+                <button onClick={() => void reconcileAll()} disabled={accountingBusy} className="flex h-9 items-center gap-2 rounded-lg bg-[#176b50] px-3.5 text-[10px] font-bold text-white hover:bg-[#12583f] disabled:opacity-50"><ArrowRight size={13}/>{accountingBusy ? "Procesando…" : "Conciliar todo"}</button>
+                <button onClick={() => void generatePendingEntries()} disabled={accountingBusy || reconciliation.adjustment_proposals.every((item) => item.status === "posted" || item.status === "rejected")} className="flex h-9 items-center gap-2 rounded-lg border border-[#d9e7de] bg-[#f7fbf8] px-3.5 text-[10px] font-bold text-[#176b50] hover:bg-[#edf6f1] disabled:cursor-not-allowed disabled:opacity-45"><FileSpreadsheet size={13}/>{accountingBusy ? "Generando…" : "Generar asientos"}</button>
+                <span className="text-[9px] text-[#849088]">Los asientos se proponen para diferencias del banco; cada uno respeta tus reglas PUC.</span>
               </div>
               <div className="mb-3 grid gap-2 rounded-xl border border-[#e9edeb] bg-[#fafcfa] p-3 text-[10px] sm:grid-cols-2">
                 <div><div className="font-bold text-[#34443b]">Banco</div><div className="mt-1 text-[#68756d]">{money(reconciliation.bank_opening_balance)} + {money(reconciliation.bank_movement_total)} = {money(reconciliation.bank_calculated_closing_balance)} · extracto: {money(reconciliation.bank_closing_balance)}</div><div className={reconciliation.balance_checks.bank_rollforward_matches ? "mt-1 text-[#176b50]" : "mt-1 text-[#a45a53]"}>Diferencia de fórmula: {money(reconciliation.bank_rollforward_difference)}</div></div>

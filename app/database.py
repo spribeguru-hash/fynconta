@@ -242,6 +242,35 @@ def post_adjustment(owner_id, proposal_id):
         return result
 
 
+def post_pending_adjustments(owner_id, statement_id):
+    """Post every eligible, not-yet-posted adjustment for one owned statement.
+
+    Calling this bulk operation is an explicit user approval; each proposal still
+    passes through the same rule, account, third-party, date and balance checks.
+    Invalid/incomplete proposals remain pending with a posting_status reason.
+    """
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """SELECT ap.id FROM fynconta.adjustment_proposals ap
+               JOIN fynconta.reconciliations r ON r.id=ap.reconciliation_id
+               JOIN fynconta.bank_statements s ON s.id=r.statement_id
+               WHERE s.owner_id=%s AND s.id=%s AND ap.status IN ('pending','approved')
+               ORDER BY ap.id FOR UPDATE OF ap""",
+            (owner_id, statement_id),
+        )
+        proposal_ids = [row["id"] for row in cur.fetchall()]
+        results = []
+        for proposal_id in proposal_ids:
+            result = _post_adjustment(cur, owner_id, proposal_id, automatic=False)
+            results.append({"proposal_id": proposal_id, **result})
+        return {
+            "generated": sum(item["status"] == "posted" and not item.get("already_posted") for item in results),
+            "pending": sum(item["status"] != "posted" for item in results),
+            "processed": len(results),
+            "details": results,
+        }
+
+
 def accounting_documents(owner_id):
     with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute("""SELECT d.id,d.document_number,d.document_type,d.document_date,d.description,d.amount,d.status,

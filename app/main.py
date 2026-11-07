@@ -298,6 +298,15 @@ def post_accounting_proposal(proposal_id: int, request: Request):
     except ValueError as e: raise HTTPException(409,str(e))
     except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo contabilizar el ajuste: '+str(e).splitlines()[0][:160])
 
+@app.post('/accounting/statements/{statement_id}/post-pending')
+def post_pending_accounting_proposals(statement_id: int, request: Request):
+    try:
+        posting = database.post_pending_adjustments(request.state.user_id,statement_id)
+        reconciliation = database.reconcile_statement(statement_id,request.state.user_id)
+        return {'posting':posting,'reconciliation':reconciliation}
+    except ValueError as e: raise HTTPException(409,str(e))
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudieron generar los asientos: '+str(e).splitlines()[0][:160])
+
 @app.get('/statements')
 def statements(request: Request):
     try: return {'statements':database.list_statements(request.state.user_id)}
