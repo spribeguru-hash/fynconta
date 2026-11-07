@@ -247,18 +247,6 @@ export default function Home() {
     finally { setAccountingBusy(false); }
   }
 
-  async function postAdjustment(proposalId: number) {
-    setAccountingBusy(true); setAccountingError("");
-    try {
-      const response = await fetch(`/api/accounting/proposals/${proposalId}/post`, { method: "POST" });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail ?? "No se pudo contabilizar el ajuste.");
-      if (data.reconciliation) setReconciliation(data.reconciliation as ReconciliationResult);
-      else if (data.posting?.status !== "posted") throw new Error(`Ajuste pendiente: ${data.posting?.status ?? "revisa reglas y terceros"}.`);
-    } catch (cause) { setAccountingError(cause instanceof Error ? cause.message : "No se pudo contabilizar."); }
-    finally { setAccountingBusy(false); }
-  }
-
   function exportCsv() {
     if (!result) return;
     const headers = ["Fecha", "Descripción", "Sucursal", "Documento", "Débito", "Crédito", "Saldo"];
@@ -318,7 +306,6 @@ export default function Home() {
           </div>
           <div className="hidden text-[11px] font-medium text-[#8b9690] xl:block">Área de trabajo <span className="mx-2 text-[#c4cbc6]">/</span> Extractos</div>
           <div className="ml-auto flex items-center gap-2.5">
-            <Link href="/accounting" className="rounded-lg border border-[#e3e9e4] bg-white px-3 py-2 text-[11px] font-semibold text-[#526158] hover:bg-[#f7faf8]">Contabilizador</Link>
             <div className="hidden items-center gap-2 rounded-full border border-[#e3e9e4] bg-white px-3 py-2 text-[11px] font-semibold text-[#68756d] sm:flex"><span className="size-1.5 rounded-full bg-[#36a275]" /> Procesamiento local</div>
             <button onClick={async () => { await fetch("/api/auth/logout", { method: "POST" }); router.push("/login"); }} className="rounded-lg border border-[#e3e9e4] bg-white px-3 py-2 text-[11px] font-semibold text-[#526158] hover:bg-[#f7faf8]">Cerrar sesión</button>
           </div>
@@ -420,7 +407,7 @@ export default function Home() {
                 return <div key={movement.id} className="grid gap-2 rounded-lg bg-[#fafcfa] p-2 sm:grid-cols-[minmax(0,1fr)_minmax(180px,1.2fr)_auto] sm:items-center"><div className="min-w-0"><div className="truncate text-[10px] font-semibold text-[#46554c]">{movement.raw_date} · {movement.description}</div><div className="mt-0.5 text-[9px] tabular-nums text-[#a45a53]">Banco: {money(signed)}</div></div><select value={manualSelections[movement.id] ?? ""} onChange={(e) => setManualSelections((current) => ({ ...current, [movement.id]: e.target.value }))} disabled={!candidates.length || accountingBusy} className="h-9 min-w-0 rounded-md border border-[#e3e9e4] bg-white px-2 text-[9px] text-[#46554c]"><option value="">{candidates.length ? "Elegir registro contable del mismo valor…" : "Sin candidato contable por valor"}</option>{candidates.map((entry) => <option key={entry.id} value={entry.id}>{entry.entry_date} · {entry.description} · {money(entry.signed_amount)}</option>)}</select><button onClick={() => void matchManually(movement.id)} disabled={accountingBusy || !manualSelections[movement.id]} className="h-9 rounded-md border border-[#d9e7de] px-3 text-[9px] font-semibold text-[#176b50] hover:bg-[#edf6f1] disabled:opacity-40">Conciliar</button></div>;
               })}</div></div>}
               {(reconciliation.adjustment_proposals.length > 0 || reconciliation.unmatched_ledger.length > 0) && <div className="grid gap-3 lg:grid-cols-2">
-                {reconciliation.adjustment_proposals.length > 0 && <div className="rounded-xl border border-[#e9edeb] p-3"><h3 className="mb-2 text-[10px] font-bold text-[#34443b]">Ajustes bancarios · propuesta contable</h3><div className="max-h-80 space-y-1.5 overflow-auto">{reconciliation.adjustment_proposals.map((item) => <div key={item.id} className="flex items-center justify-between gap-3 border-b border-[#f0f2f1] py-1.5 text-[10px] last:border-0"><span className="min-w-0 truncate text-[#68756d]">{item.description}<span className="ml-1 text-[9px] text-[#929c95]">{item.accounting_document_number ?? postingStatusLabel(item.posting_status ?? item.status)}</span></span><span className="flex shrink-0 items-center gap-2"><b className="font-semibold tabular-nums text-[#a45a53]">{money(item.amount)}</b>{item.status !== "posted" && <button disabled={accountingBusy} onClick={() => void postAdjustment(item.id)} className="rounded-md border border-[#d9e7de] px-2 py-1 text-[9px] font-bold text-[#176b50] hover:bg-[#edf6f1] disabled:opacity-40">Contabilizar</button>}</span></div>)}</div><Link href="/accounting" className="mt-2 inline-block text-[9px] font-semibold text-[#176b50] hover:underline">Configurar PUC y reglas →</Link></div>}
+                {reconciliation.adjustment_proposals.length > 0 && <div className="rounded-xl border border-[#e9edeb] p-3"><h3 className="mb-2 text-[10px] font-bold text-[#34443b]">Movimientos bancarios · estado contable</h3><div className="max-h-80 space-y-1.5 overflow-auto">{reconciliation.adjustment_proposals.map((item) => <div key={item.id} className="flex items-center justify-between gap-3 border-b border-[#f0f2f1] py-1.5 text-[10px] last:border-0"><span className="min-w-0 truncate text-[#68756d]">{item.description}<span className="ml-1 text-[9px] text-[#929c95]">{item.accounting_document_number ?? postingStatusLabel(item.posting_status ?? item.status)}</span></span><b className="shrink-0 font-semibold tabular-nums text-[#a45a53]">{money(item.amount)}</b></div>)}</div><Link href="/accounting" className="mt-2 inline-block text-[9px] font-semibold text-[#176b50] hover:underline">Reglas y cuentas PUC →</Link></div>}
                 {reconciliation.unmatched_ledger.length > 0 && <div className="rounded-xl border border-[#e9edeb] p-3"><h3 className="mb-2 text-[10px] font-bold text-[#34443b]">Movimientos contables pendientes · {reconciliation.unmatched_ledger.length}</h3><div className="max-h-80 space-y-1.5 overflow-auto">{reconciliation.unmatched_ledger.map((item) => <div key={item.id} className="flex justify-between gap-3 text-[10px]"><span className="truncate text-[#68756d]">{item.entry_date} · {item.description}</span><span className="shrink-0 font-semibold tabular-nums">{money(item.signed_amount)}</span></div>)}</div></div>}
               </div>}
             </div>}
