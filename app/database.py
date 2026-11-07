@@ -60,6 +60,178 @@ def get_user_by_email(email: str):
         return dict(row) if row else None
 
 
+def accounting_config(owner_id):
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT code,name,active FROM fynconta.chart_accounts WHERE owner_id=%s ORDER BY code", (owner_id,))
+        accounts = [dict(r) for r in cur.fetchall()]
+        cur.execute("SELECT id,identification_type,identification_number,legal_name,role,is_preliminary,is_generic,active FROM fynconta.third_parties WHERE owner_id=%s ORDER BY legal_name", (owner_id,))
+        parties = [dict(r) for r in cur.fetchall()]
+        cur.execute("""SELECT b.id,b.account_number,b.bank_name,b.bank_account_code,b.bank_third_party_id,t.legal_name AS bank_third_party
+                       FROM fynconta.bank_account_configs b LEFT JOIN fynconta.third_parties t ON t.id=b.bank_third_party_id
+                       WHERE b.owner_id=%s ORDER BY b.account_number""", (owner_id,))
+        bank_accounts = [dict(r) for r in cur.fetchall()]
+        cur.execute("SELECT id,account_number,phrase,flow,document_type,counterpart_account_code,third_party_strategy,auto_post,active,priority FROM fynconta.posting_rules WHERE owner_id=%s ORDER BY priority,id", (owner_id,))
+        rules = [dict(r) for r in cur.fetchall()]
+        return {"accounts": accounts, "third_parties": parties, "bank_accounts": bank_accounts, "rules": rules}
+
+
+def save_chart_account(owner_id, code, name):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO fynconta.chart_accounts(owner_id,code,name) VALUES (%s,%s,%s)
+                       ON CONFLICT(owner_id,code) DO UPDATE SET name=EXCLUDED.name,active=true""", (owner_id,code.strip(),name.strip()))
+
+
+def save_third_party(owner_id, identification_type, identification_number, legal_name, role, is_generic=False):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO fynconta.third_parties(owner_id,identification_type,identification_number,legal_name,role,is_generic)
+                       VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(owner_id,identification_type,identification_number)
+                       DO UPDATE SET legal_name=EXCLUDED.legal_name,role=EXCLUDED.role,is_preliminary=false,is_generic=EXCLUDED.is_generic,active=true""",
+                    (owner_id,identification_type.strip(),identification_number.strip(),legal_name.strip(),role,is_generic))
+
+
+def save_bank_account_config(owner_id, account_number, bank_name, bank_account_code, bank_third_party_id):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM fynconta.chart_accounts WHERE owner_id=%s AND code=%s AND active", (owner_id,bank_account_code))
+        if not cur.fetchone(): raise ValueError("La cuenta contable de bancos debe existir en el PUC del cliente")
+        if bank_third_party_id:
+            cur.execute("SELECT 1 FROM fynconta.third_parties WHERE owner_id=%s AND id=%s AND role='bank' AND active", (owner_id,bank_third_party_id))
+            if not cur.fetchone(): raise ValueError("El tercero del banco no existe para este usuario")
+        cur.execute("""INSERT INTO fynconta.bank_account_configs(owner_id,account_number,bank_name,bank_account_code,bank_third_party_id)
+                       VALUES (%s,%s,%s,%s,%s) ON CONFLICT(owner_id,account_number) DO UPDATE SET bank_name=EXCLUDED.bank_name,
+                       bank_account_code=EXCLUDED.bank_account_code,bank_third_party_id=EXCLUDED.bank_third_party_id,active=true""",
+                    (owner_id,account_number.strip(),bank_name.strip(),bank_account_code.strip(),bank_third_party_id))
+
+
+def save_posting_rule(owner_id, account_number, phrase, flow, document_type, counterpart_account_code, third_party_strategy, auto_post, priority):
+    expected_type = "CE" if flow == "debit" else "CI"
+    if document_type != expected_type: raise ValueError("Los cargos deben generar CE y los abonos deben generar CI")
+    if (flow == "debit" and third_party_strategy == "generic_customer") or (flow == "credit" and third_party_strategy == "generic_supplier"):
+        raise ValueError("El tipo de tercero genérico no corresponde al sentido del movimiento")
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM fynconta.bank_account_configs WHERE owner_id=%s AND account_number=%s AND active", (owner_id,account_number))
+        if not cur.fetchone(): raise ValueError("Configura primero la cuenta bancaria contable")
+        cur.execute("SELECT 1 FROM fynconta.chart_accounts WHERE owner_id=%s AND code=%s AND active", (owner_id,counterpart_account_code))
+        if not cur.fetchone(): raise ValueError("La cuenta contraparte debe existir en el catálogo PUC")
+        if auto_post and third_party_strategy == "bank":
+            cur.execute("SELECT 1 FROM fynconta.bank_account_configs WHERE owner_id=%s AND account_number=%s AND bank_third_party_id IS NOT NULL AND active", (owner_id,account_number))
+            if not cur.fetchone(): raise ValueError("Asocia el tercero banco para auto contabilizar con tercero obligatorio")
+        if auto_post and third_party_strategy in {"generic_supplier","generic_customer"}:
+            role = "supplier" if third_party_strategy == "generic_supplier" else "customer"
+            cur.execute("SELECT 1 FROM fynconta.third_parties WHERE owner_id=%s AND role=%s AND is_generic AND active", (owner_id,role))
+            if not cur.fetchone(): raise ValueError("Crea primero el tercero genérico obligatorio")
+        cur.execute("""INSERT INTO fynconta.posting_rules(owner_id,account_number,phrase,flow,document_type,counterpart_account_code,
+                       third_party_strategy,auto_post,priority) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (owner_id,account_number.strip(),phrase.strip(),flow,document_type,counterpart_account_code.strip(),third_party_strategy,auto_post,priority))
+
+
+def toggle_posting_rule(owner_id, rule_id, active, auto_post):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE fynconta.posting_rules SET active=%s,auto_post=%s WHERE owner_id=%s AND id=%s", (active,auto_post,owner_id,rule_id))
+        if not cur.rowcount: raise ValueError("No se encontró la regla para este usuario")
+
+
+def _post_adjustment(cur, owner_id, proposal_id, *, automatic=True):
+    cur.execute("""SELECT ap.id,ap.status,bm.id AS movement_id,bm.movement_date,bm.raw_date,bm.description,bm.debit_amount,bm.credit_amount,
+                       s.account_number,s.bank,s.verification
+                   FROM fynconta.adjustment_proposals ap JOIN fynconta.reconciliations r ON r.id=ap.reconciliation_id
+                   JOIN fynconta.bank_statements s ON s.id=r.statement_id JOIN fynconta.bank_movements bm ON bm.id=ap.bank_movement_id
+                   WHERE ap.id=%s AND s.owner_id=%s FOR UPDATE OF ap""", (proposal_id,owner_id))
+    proposal = cur.fetchone()
+    if not proposal: raise ValueError("La propuesta no pertenece a esta cuenta")
+    def finish(result):
+        cur.execute("UPDATE fynconta.adjustment_proposals SET posting_status=%s WHERE id=%s", (result["status"],proposal_id))
+        return result
+    if proposal["status"] == "posted": return finish({"status":"posted","already_posted":True})
+    if proposal["status"] == "rejected": raise ValueError("Esta propuesta fue rechazada y no puede contabilizarse")
+    if proposal["verification"].get("status") != "extraccion_completa": return finish({"status":"pending_extraction_review"})
+    debit = Decimal(proposal["debit_amount"]).quantize(Decimal("0.01"))
+    credit = Decimal(proposal["credit_amount"]).quantize(Decimal("0.01"))
+    flow = "debit" if debit > 0 else "credit"
+    if debit > 0 and credit > 0: raise ValueError("El movimiento tiene débito y crédito simultáneos; requiere revisión")
+    if debit == 0 and credit == 0: return finish({"status":"pending_zero_amount"})
+    description_key = _norm(proposal["description"])
+    cur.execute("""SELECT id,phrase,document_type,counterpart_account_code,third_party_strategy,auto_post,priority
+                   FROM fynconta.posting_rules WHERE owner_id=%s AND account_number=%s AND flow=%s AND active
+                   ORDER BY priority,id""", (owner_id,proposal["account_number"],flow))
+    rules = [r for r in cur.fetchall() if _norm(r["phrase"]) in description_key]
+    if not rules: return finish({"status":"pending_rule"})
+    if len(rules) > 1 and rules[0]["priority"] == rules[1]["priority"]:
+        return finish({"status":"ambiguous_rule"})
+    rule = rules[0]
+    if automatic and not rule["auto_post"]: return finish({"status":"pending_approval","rule_id":rule["id"]})
+    cur.execute("""SELECT bank_account_code,bank_third_party_id FROM fynconta.bank_account_configs
+                   WHERE owner_id=%s AND account_number=%s AND active""", (owner_id,proposal["account_number"]))
+    bank_config = cur.fetchone()
+    if not bank_config: return finish({"status":"pending_bank_account"})
+    cur.execute("SELECT 1 FROM fynconta.chart_accounts WHERE owner_id=%s AND code=%s AND active", (owner_id,rule["counterpart_account_code"]))
+    if not cur.fetchone(): return finish({"status":"pending_account"})
+
+    strategy = rule["third_party_strategy"]
+    party_id = None
+    if strategy == "bank":
+        party_id = bank_config["bank_third_party_id"]
+    elif strategy in {"generic_supplier","generic_customer"}:
+        role = "supplier" if strategy == "generic_supplier" else "customer"
+        cur.execute("SELECT id FROM fynconta.third_parties WHERE owner_id=%s AND role=%s AND is_generic AND active ORDER BY id LIMIT 1", (owner_id,role))
+        found = cur.fetchone(); party_id = found["id"] if found else None
+    elif strategy == "nit_or_preliminary":
+        match = re.search(r"(?i)\b(NIT|CC|C\.?C\.?|C[ÉE]DULA)\s*(?:N[Oº.]?\s*)?[:#-]?\s*([0-9][0-9.\-]{5,17})", proposal["description"])
+        if match:
+            id_type = "CC" if "C" in match.group(1).upper() else "NIT"
+            identifier = re.sub(r"\\D", "", match.group(2))
+            cur.execute("SELECT id FROM fynconta.third_parties WHERE owner_id=%s AND regexp_replace(identification_number,'[^0-9]','','g')=%s ORDER BY is_preliminary,id LIMIT 1", (owner_id,identifier))
+            found = cur.fetchone()
+            if found: party_id = found["id"]
+            else:
+                cur.execute("INSERT INTO fynconta.third_parties(owner_id,identification_type,identification_number,legal_name,role,is_preliminary) VALUES (%s,%s,%s,%s,%s,true) RETURNING id",
+                            (owner_id,id_type,identifier,f"Tercero pendiente {identifier}","customer" if flow == "credit" else "supplier"))
+                party_id = cur.fetchone()["id"]
+    if not party_id: return finish({"status":"pending_third_party"})
+
+    amount = (debit + credit).quantize(Decimal("0.01"))
+    doc_type = rule["document_type"]
+    doc_number = f"FYN-{doc_type}-{proposal_id}"
+    doc_date = proposal["movement_date"]
+    if not doc_date: return finish({"status":"pending_date"})
+    cur.execute("""INSERT INTO fynconta.accounting_documents(owner_id,proposal_id,bank_movement_id,document_type,document_number,
+                   document_date,description,third_party_id,amount)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                (owner_id,proposal_id,proposal["movement_id"],doc_type,doc_number,doc_date,proposal["description"],party_id,amount))
+    document_id = cur.fetchone()["id"]
+    bank_code = bank_config["bank_account_code"]
+    counterpart = rule["counterpart_account_code"]
+    if flow == "debit":
+        lines = [(counterpart,amount,Decimal("0")),(bank_code,Decimal("0"),amount)]
+    else:
+        lines = [(bank_code,amount,Decimal("0")),(counterpart,Decimal("0"),amount)]
+    cur.executemany("INSERT INTO fynconta.accounting_lines(document_id,line_number,account_code,third_party_id,debit,credit,description) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                    [(document_id,i,code,party_id,dr,cr,proposal["description"]) for i,(code,dr,cr) in enumerate(lines,1)])
+    if sum(line[1] for line in lines) != sum(line[2] for line in lines): raise RuntimeError("Asiento desbalanceado; transacción cancelada")
+    cur.execute("UPDATE fynconta.adjustment_proposals SET status='posted',posting_status='posted',reviewed_at=now() WHERE id=%s", (proposal_id,))
+    return {"status":"posted","document_id":document_id,"document_number":doc_number,"document_type":doc_type,"amount":float(amount)}
+
+
+def post_adjustment(owner_id, proposal_id):
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        result = _post_adjustment(cur,owner_id,proposal_id,automatic=False)
+        cur.execute("SELECT r.statement_id FROM fynconta.adjustment_proposals ap JOIN fynconta.reconciliations r ON r.id=ap.reconciliation_id WHERE ap.id=%s", (proposal_id,))
+        row = cur.fetchone()
+        if row: result["statement_id"] = row["statement_id"]
+        return result
+
+
+def accounting_documents(owner_id):
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("""SELECT d.id,d.document_number,d.document_type,d.document_date,d.description,d.amount,d.status,
+                       p.legal_name AS third_party,p.identification_number,
+                       COALESCE(json_agg(json_build_object('account_code',l.account_code,'debit',l.debit,'credit',l.credit)
+                         ORDER BY l.line_number) FILTER (WHERE l.id IS NOT NULL),'[]') AS lines
+                   FROM fynconta.accounting_documents d JOIN fynconta.third_parties p ON p.id=d.third_party_id
+                   LEFT JOIN fynconta.accounting_lines l ON l.document_id=d.id
+                   WHERE d.owner_id=%s GROUP BY d.id,p.legal_name,p.identification_number ORDER BY d.document_date DESC,d.id DESC LIMIT 500""", (owner_id,))
+        return [dict(r) for r in cur.fetchall()]
+
+
 def save_statement(*, owner_id, bank, filename, pdf_bytes, pages, transactions, summary, header, presentation, verification):
     pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
     start = parse_date(header.get("period_start"))
@@ -316,8 +488,21 @@ def reconcile_statement(statement_id: int, owner_id, date_tolerance_days: int = 
                    VALUES (%s,%s,%s,%s) ON CONFLICT (reconciliation_id,bank_movement_id) DO NOTHING""",
                 (recon_id, movement["id"], movement["description"], amount),
             )
+            cur.execute("SELECT id FROM fynconta.adjustment_proposals WHERE reconciliation_id=%s AND bank_movement_id=%s", (recon_id,movement["id"]))
+            proposal_id = cur.fetchone()[0]
+            _post_adjustment(cur, owner_id, proposal_id, automatic=True)
 
-        book_close = ledger_import["closing_balance"]
+        cur.execute("""SELECT d.bank_movement_id,COALESCE(SUM(CASE WHEN d.document_type='CI' THEN d.amount ELSE -d.amount END),0) AS net,
+                       COUNT(*) AS document_count
+                   FROM fynconta.accounting_documents d JOIN fynconta.adjustment_proposals ap ON ap.id=d.proposal_id
+                   WHERE ap.reconciliation_id=%s AND d.owner_id=%s AND d.status='posted'
+                   GROUP BY d.bank_movement_id""", (recon_id,owner_id))
+        posted_rows = cur.fetchall()
+        posted_movement_ids = {r["bank_movement_id"] for r in posted_rows}
+        posted_net = sum((Decimal(r["net"]) for r in posted_rows), Decimal("0.00")).quantize(Decimal("0.01"))
+        unmatched_bank = [m for m in unmatched_bank if m["id"] not in posted_movement_ids]
+
+        book_close = (Decimal(ledger_import["closing_balance"]) + posted_net).quantize(Decimal("0.01")) if ledger_import["closing_balance"] is not None else None
         book_open = ledger_import["opening_balance"]
         ledger_period_filter = ""
         ledger_total_params = [import_id]
@@ -329,7 +514,7 @@ def reconcile_statement(statement_id: int, owner_id, date_tolerance_days: int = 
                 FROM fynconta.ledger_entries WHERE import_id=%s {ledger_period_filter}""",
             ledger_total_params,
         )
-        book_net = Decimal(cur.fetchone()[0]).quantize(Decimal("0.01"))
+        book_net = (Decimal(cur.fetchone()[0]) + posted_net).quantize(Decimal("0.01"))
 
         bank_open = statement["opening_balance"]
         bank_close = statement["closing_balance"]
@@ -364,7 +549,9 @@ def reconcile_statement(statement_id: int, owner_id, date_tolerance_days: int = 
                book_closing_balance=%s,bank_closing_balance=%s,difference=%s,completed_at=%s WHERE id=%s""",
             (status, book_open, book_close, bank_close, float(difference) if difference is not None else None, completed, recon_id),
         )
-        cur.execute("SELECT id,description,amount,status FROM fynconta.adjustment_proposals WHERE reconciliation_id=%s ORDER BY id", (recon_id,))
+        cur.execute("""SELECT ap.id,ap.description,ap.amount,ap.status,ap.posting_status,d.document_number AS accounting_document_number,d.document_type
+                       FROM fynconta.adjustment_proposals ap LEFT JOIN fynconta.accounting_documents d ON d.proposal_id=ap.id
+                       WHERE ap.reconciliation_id=%s ORDER BY ap.id""", (recon_id,))
         proposals = [dict(r) for r in cur.fetchall()]
 
         def compact(rows):
@@ -374,7 +561,7 @@ def reconcile_statement(statement_id: int, owner_id, date_tolerance_days: int = 
             "reconciliation_id": recon_id,
             "statement_id": statement_id,
             "status": status,
-            "matches": len(match_rows),
+            "matches": len(match_rows) + len(posted_rows),
             "automatic_matches_this_run": len(automatic),
             "unmatched_bank_count": len(unmatched_bank),
             "unmatched_ledger_count": len(unmatched_ledger),

@@ -97,6 +97,37 @@ class ManualMatchPayload(BaseModel):
     bank_movement_id:int
     ledger_entry_id:int
 
+class ChartAccountPayload(BaseModel):
+    code: str
+    name: str
+
+class ThirdPartyPayload(BaseModel):
+    identification_type: str
+    identification_number: str
+    legal_name: str
+    role: str = 'other'
+    is_generic: bool = False
+
+class BankAccountConfigPayload(BaseModel):
+    account_number: str
+    bank_name: str
+    bank_account_code: str
+    bank_third_party_id: int | None = None
+
+class PostingRulePayload(BaseModel):
+    account_number: str
+    phrase: str
+    flow: str
+    document_type: str
+    counterpart_account_code: str
+    third_party_strategy: str
+    auto_post: bool = False
+    priority: int = 100
+
+class PostingRuleTogglePayload(BaseModel):
+    active: bool
+    auto_post: bool
+
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 @app.get('/',response_class=HTMLResponse)
 def home(): return (ROOT/'static'/'index.html').read_text(encoding='utf-8')
@@ -166,6 +197,65 @@ async def upload(request: Request, file:UploadFile=File(...), bank:str=Form(...)
     except Exception as e: raise HTTPException(422,f'No se pudo procesar el PDF: {e}')
 @app.get('/health')
 def health(): return {'status':'ok'}
+
+@app.get('/accounting/config')
+def get_accounting_config(request: Request):
+    try: return database.accounting_config(request.state.user_id)
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo cargar la configuración contable: '+str(e).splitlines()[0][:160])
+
+@app.post('/accounting/accounts')
+def create_chart_account(payload: ChartAccountPayload, request: Request):
+    if not payload.code.strip() or not payload.name.strip(): raise HTTPException(422,'Código y nombre son obligatorios')
+    try: database.save_chart_account(request.state.user_id,payload.code,payload.name); return {'status':'saved'}
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo guardar la cuenta: '+str(e).splitlines()[0][:160])
+
+@app.post('/accounting/third-parties')
+def create_third_party(payload: ThirdPartyPayload, request: Request):
+    if payload.role not in {'bank','supplier','customer','other'}: raise HTTPException(422,'Tipo de tercero inválido')
+    if not payload.identification_number.strip() or not payload.legal_name.strip(): raise HTTPException(422,'Identificación y razón social son obligatorias')
+    try: database.save_third_party(request.state.user_id,payload.identification_type,payload.identification_number,payload.legal_name,payload.role,payload.is_generic); return {'status':'saved'}
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo guardar el tercero: '+str(e).splitlines()[0][:160])
+
+@app.post('/accounting/bank-accounts')
+def configure_bank_account(payload: BankAccountConfigPayload, request: Request):
+    try:
+        database.save_bank_account_config(request.state.user_id,payload.account_number,payload.bank_name,payload.bank_account_code,payload.bank_third_party_id)
+        return {'status':'saved'}
+    except ValueError as e: raise HTTPException(409,str(e))
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo configurar la cuenta bancaria: '+str(e).splitlines()[0][:160])
+
+@app.post('/accounting/rules')
+def create_posting_rule(payload: PostingRulePayload, request: Request):
+    if payload.flow not in {'debit','credit'} or payload.document_type not in {'CE','CI'}: raise HTTPException(422,'Flujo o comprobante inválido')
+    if payload.third_party_strategy not in {'bank','nit_or_preliminary','generic_supplier','generic_customer'}: raise HTTPException(422,'Regla de tercero inválida')
+    if not payload.phrase.strip(): raise HTTPException(422,'Define una frase de la glosa para activar la regla')
+    try:
+        database.save_posting_rule(request.state.user_id,payload.account_number,payload.phrase,payload.flow,payload.document_type,payload.counterpart_account_code,payload.third_party_strategy,payload.auto_post,payload.priority)
+        return {'status':'saved'}
+    except ValueError as e: raise HTTPException(409,str(e))
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo guardar la regla: '+str(e).splitlines()[0][:160])
+
+@app.post('/accounting/rules/{rule_id}/toggle')
+def toggle_accounting_rule(rule_id: int, payload: PostingRuleTogglePayload, request: Request):
+    try: database.toggle_posting_rule(request.state.user_id,rule_id,payload.active,payload.auto_post); return {'status':'saved'}
+    except ValueError as e: raise HTTPException(404,str(e))
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo actualizar la regla: '+str(e).splitlines()[0][:160])
+
+@app.get('/accounting/documents')
+def get_accounting_documents(request: Request):
+    try: return {'documents':database.accounting_documents(request.state.user_id)}
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudieron consultar los comprobantes: '+str(e).splitlines()[0][:160])
+
+@app.post('/accounting/proposals/{proposal_id}/post')
+def post_accounting_proposal(proposal_id: int, request: Request):
+    try:
+        posted = database.post_adjustment(request.state.user_id,proposal_id)
+        if posted.get('status') == 'posted' and posted.get('statement_id'):
+            refreshed = database.reconcile_statement(posted['statement_id'],request.state.user_id)
+            return {'posting':posted,'reconciliation':refreshed}
+        return {'posting':posted}
+    except ValueError as e: raise HTTPException(409,str(e))
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo contabilizar el ajuste: '+str(e).splitlines()[0][:160])
 
 @app.get('/statements')
 def statements(request: Request):

@@ -10,6 +10,7 @@ FynConta/
 ├── database/schema.sql          # Migración SQL inicial del esquema fynconta
 ├── database/0002_reconciliation_data.sql # Campos adicionales para conciliación
 ├── database/0003_user_accounts.sql # Cuentas y separación de datos por usuario
+├── database/0004_accounting_engine.sql # Catálogo PUC, reglas CE/CI y comprobantes
 ├── frontend/                    # Next.js 16, React 19 y Tailwind CSS 4
 │   └── src/app/                  # Dashboard y ruta proxy /api/upload
 ├── Plus_Jakarta_Sans/            # Archivos de la tipografía suministrada
@@ -60,6 +61,10 @@ npm run db:migrate:status
 ```
 
 El comando `upgrade` aplica las migraciones pendientes de forma transaccional y las registra en `fynconta.schema_migrations`. Es seguro repetirlo. Las tablas se crean dentro del esquema aislado `fynconta`; no elimina ni modifica tablas de otros esquemas. La migración de usuarios conserva los extractos anteriores sin asignarlos a una persona automáticamente; para seguridad, quedan fuera de las cuentas nuevas hasta una asignación administrativa.
+
+## Contabilizador
+
+En `/accounting`, cada usuario registra su catálogo de cuentas, terceros y vínculo cuenta bancaria ↔ cuenta PUC. Las reglas se configuran por glosa y sentido: débitos generan CE y créditos generan CI. Sólo reglas marcadas para auto contabilizar publican automáticamente un asiento balanceado; sin cuenta, tercero, fecha o regla inequívoca, queda pendiente de revisión. Los comprobantes conservan vínculo único con el movimiento bancario para evitar duplicados. Los documentos quedan registrados en FynConta; la integración con software contable externo/DIAN requiere sus APIs y credenciales autorizadas.
 
 Para cruzar registros internos, importa un CSV con columnas `Fecha`, `Descripción` y `Valor` firmado (débitos negativos, créditos positivos), o `Fecha`, `Descripción`, `Débito` y `Crédito`. `Referencia`/`Documento` es opcional. La conciliación compara cuenta, valor y fecha (±3 días); si hay más de un candidato equivalente, lo deja pendiente para revisión manual. Los ajustes bancarios quedan como propuestas pendientes; no se contabilizan sin aprobación.
 
