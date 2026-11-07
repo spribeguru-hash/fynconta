@@ -38,17 +38,24 @@ def parse_amount(value: str | None) -> Decimal:
     return value_decimal.quantize(Decimal("0.01"))
 
 
-def _date(value: str):
+def _date(value: str, year_hint: int | None = None):
     text = (value or "").strip()
     for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y"):
         try:
             return datetime.strptime(text, fmt).date()
         except ValueError:
             pass
+    if year_hint is not None:
+        for fmt in ("%d/%m", "%d-%m", "%d.%m"):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                return parsed.replace(year=year_hint).date()
+            except ValueError:
+                pass
     raise ValueError(f"Fecha no válida: {value}")
 
 
-def parse_ledger_csv(data: bytes):
+def parse_ledger_csv(data: bytes, year_hint: int | None = None):
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -81,7 +88,7 @@ def parse_ledger_csv(data: bytes):
         if not any(str(value or "").strip() for value in raw.values()):
             continue
         try:
-            entry_date = _date(raw.get(date_col, ""))
+            entry_date = _date(raw.get(date_col, ""), year_hint)
             description = str(raw.get(description_col, "")).strip()
             if not description:
                 raise ValueError("descripción vacía")

@@ -158,6 +158,8 @@ export default function Home() {
       const form = new FormData();
       form.append("file", ledgerFile); form.append("account_number", ledgerAccount.trim());
       form.append("opening_balance", ledgerOpening); form.append("closing_balance", ledgerClosing);
+      const periodYear = result.header.period_start?.match(/\b(20\d{2})\b/)?.[1] ?? result.header.period_end?.match(/\b(20\d{2})\b/)?.[1];
+      if (periodYear) form.append("period_year", periodYear);
       const imported = await fetch("/api/ledger/import", { method: "POST", body: form });
       const importResult = await imported.json();
       if (!imported.ok) throw new Error(importResult.detail ?? "No se pudo importar la contabilidad.");

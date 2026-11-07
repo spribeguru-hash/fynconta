@@ -180,13 +180,15 @@ def statement(statement_id:int, request: Request):
     return {'statement_id':item['id'],'bank':item['bank'],'filename':item['source_filename'],'pages':item['page_count'],'count':item['movement_count'],'transactions':item['transactions'],'summary':item['summary'],'header':item['header'],'presentation':item['presentation'],'verification':item['verification'],'persistence':{'status':'saved','statement_id':item['id']}}
 
 @app.post('/ledger/import')
-async def import_ledger(request: Request,file:UploadFile=File(...),account_number:str=Form(...),opening_balance:str=Form(''),closing_balance:str=Form('')):
+async def import_ledger(request: Request,file:UploadFile=File(...),account_number:str=Form(...),opening_balance:str=Form(''),closing_balance:str=Form(''),period_year:int|None=Form(None)):
     if not file.filename.lower().endswith('.csv'): raise HTTPException(400,'Selecciona un archivo CSV con los movimientos contables')
     content=await file.read()
     if len(content)>25*1024*1024: raise HTTPException(413,'El CSV supera 25 MB')
     if not account_number.strip(): raise HTTPException(400,'Indica el mismo número de cuenta que aparece en el extracto')
     try:
-        rows=parse_ledger_csv(content)
+        if period_year is not None and not 2000 <= period_year <= 2100:
+            raise ValueError("El año del período no es válido")
+        rows=parse_ledger_csv(content, year_hint=period_year)
         opening=float(parse_amount(opening_balance)) if opening_balance.strip() else None
         closing=float(parse_amount(closing_balance)) if closing_balance.strip() else None
         result=database.save_ledger_import(owner_id=request.state.user_id,filename=file.filename,file_bytes=content,account_number=account_number.strip(),opening_balance=opening,closing_balance=closing,rows=rows)
