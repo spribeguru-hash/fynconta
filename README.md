@@ -11,6 +11,7 @@ FynConta/
 ├── database/0002_reconciliation_data.sql # Campos adicionales para conciliación
 ├── database/0003_user_accounts.sql # Cuentas y separación de datos por usuario
 ├── database/0004_accounting_engine.sql # Catálogo PUC, reglas CE/CI y comprobantes
+├── database/0005_chart_account_details.sql # Metadatos PUC y marcas tributarias
 ├── frontend/                    # Next.js 16, React 19 y Tailwind CSS 4
 │   └── src/app/                  # Dashboard y ruta proxy /api/upload
 ├── Plus_Jakarta_Sans/            # Archivos de la tipografía suministrada
@@ -64,7 +65,7 @@ El comando `upgrade` aplica las migraciones pendientes de forma transaccional y 
 
 ## Contabilizador
 
-En `/accounting`, cada usuario registra su catálogo de cuentas, terceros y vínculo cuenta bancaria ↔ cuenta PUC. Las reglas se configuran por glosa y sentido: débitos generan CE y créditos generan CI. Sólo reglas marcadas para auto contabilizar publican automáticamente un asiento balanceado; sin cuenta, tercero, fecha o regla inequívoca, queda pendiente de revisión. Los comprobantes conservan vínculo único con el movimiento bancario para evitar duplicados. Los documentos quedan registrados en FynConta; la integración con software contable externo/DIAN requiere sus APIs y credenciales autorizadas.
+En `/accounting`, cada usuario puede importar su catálogo PUC desde XLSX y editar nombre, categoría, naturaleza, tesorería, marca tributaria, retención y estado; el código queda fijo para conservar referencias contables. La importación Aliaddo reconoce `Cuenta`, `Nombre`, `Naturaleza`, `Tesoreria`, `Es para impuesto?` y `Para certificado retencion?`. También se configuran terceros y el vínculo cuenta bancaria ↔ cuenta PUC. Las reglas se definen por glosa y sentido: débitos generan CE y créditos generan CI. Sólo reglas marcadas para contabilizar automáticamente crean un asiento balanceado; sin cuenta, tercero, fecha o regla inequívoca, queda pendiente de revisión. Los comprobantes conservan vínculo único con el movimiento bancario para evitar duplicados. Los documentos quedan registrados en FynConta; la integración con software contable externo/DIAN requiere sus APIs y credenciales autorizadas.
 
 Para cruzar registros internos, importa un CSV con columnas `Fecha`, `Descripción` y `Valor` firmado (débitos negativos, créditos positivos), o `Fecha`, `Descripción`, `Débito` y `Crédito`. `Referencia`/`Documento` es opcional. La conciliación compara cuenta, valor y fecha (±3 días); si hay más de un candidato equivalente, lo deja pendiente para revisión manual. Los ajustes bancarios quedan como propuestas pendientes; no se contabilizan sin aprobación.
 

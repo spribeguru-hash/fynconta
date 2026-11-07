@@ -13,7 +13,7 @@ from pathlib import Path
 
 import psycopg2
 from dotenv import load_dotenv
-from psycopg2.extras import Json, RealDictCursor
+from psycopg2.extras import Json, RealDictCursor, execute_values
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -62,7 +62,7 @@ def get_user_by_email(email: str):
 
 def accounting_config(owner_id):
     with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute("SELECT code,name,active FROM fynconta.chart_accounts WHERE owner_id=%s ORDER BY code", (owner_id,))
+        cur.execute("SELECT code,name,category_code,nature,treasury,tax_flag,retention_certificate,active FROM fynconta.chart_accounts WHERE owner_id=%s ORDER BY code", (owner_id,))
         accounts = [dict(r) for r in cur.fetchall()]
         cur.execute("SELECT id,identification_type,identification_number,legal_name,role,is_preliminary,is_generic,active FROM fynconta.third_parties WHERE owner_id=%s ORDER BY legal_name", (owner_id,))
         parties = [dict(r) for r in cur.fetchall()]
@@ -75,10 +75,32 @@ def accounting_config(owner_id):
         return {"accounts": accounts, "third_parties": parties, "bank_accounts": bank_accounts, "rules": rules}
 
 
-def save_chart_account(owner_id, code, name):
+def save_chart_account(owner_id, code, name, category_code=None, nature=None, treasury=None, tax_flag=False, retention_certificate=None):
     with connect() as conn, conn.cursor() as cur:
-        cur.execute("""INSERT INTO fynconta.chart_accounts(owner_id,code,name) VALUES (%s,%s,%s)
-                       ON CONFLICT(owner_id,code) DO UPDATE SET name=EXCLUDED.name,active=true""", (owner_id,code.strip(),name.strip()))
+        cur.execute("""INSERT INTO fynconta.chart_accounts(owner_id,code,name,category_code,nature,treasury,tax_flag,retention_certificate)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT(owner_id,code) DO UPDATE SET name=EXCLUDED.name,category_code=EXCLUDED.category_code,
+                       nature=EXCLUDED.nature,treasury=EXCLUDED.treasury,tax_flag=EXCLUDED.tax_flag,
+                       retention_certificate=EXCLUDED.retention_certificate,active=true""",
+                    (owner_id,code.strip(),name.strip(),category_code,nature,treasury,tax_flag,retention_certificate))
+
+
+def update_chart_account(owner_id, code, *, name, category_code, nature, treasury, tax_flag, retention_certificate, active):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("""UPDATE fynconta.chart_accounts SET name=%s,category_code=%s,nature=%s,treasury=%s,tax_flag=%s,
+                       retention_certificate=%s,active=%s WHERE owner_id=%s AND code=%s""",
+                    (name.strip(),category_code,nature,treasury,tax_flag,retention_certificate,active,owner_id,code))
+        if not cur.rowcount: raise ValueError("No se encontró esa cuenta PUC para este usuario")
+
+
+def import_chart_accounts(owner_id, rows):
+    with connect() as conn, conn.cursor() as cur:
+        values = [(owner_id,r["code"],r["name"],r.get("category_code"),r.get("nature"),r.get("treasury"),r.get("tax_flag",False),r.get("retention_certificate")) for r in rows]
+        execute_values(cur,"""INSERT INTO fynconta.chart_accounts(owner_id,code,name,category_code,nature,treasury,tax_flag,retention_certificate)
+                       VALUES %s ON CONFLICT(owner_id,code) DO UPDATE SET name=EXCLUDED.name,category_code=EXCLUDED.category_code,
+                       nature=EXCLUDED.nature,treasury=EXCLUDED.treasury,tax_flag=EXCLUDED.tax_flag,
+                       retention_certificate=EXCLUDED.retention_certificate,active=true""",values,page_size=500)
+    return {"imported_count":len(rows),"updated_or_created_count":len(rows)}
 
 
 def save_third_party(owner_id, identification_type, identification_number, legal_name, role, is_generic=False):

@@ -19,6 +19,7 @@ MIGRATIONS = [
     ("0002_reconciliation_data", ROOT / "database" / "0002_reconciliation_data.sql"),
     ("0003_user_accounts", ROOT / "database" / "0003_user_accounts.sql"),
     ("0004_accounting_engine", ROOT / "database" / "0004_accounting_engine.sql"),
+    ("0005_chart_account_details", ROOT / "database" / "0005_chart_account_details.sql"),
 ]
 
 

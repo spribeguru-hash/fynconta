@@ -14,6 +14,7 @@ import pymupdf
 import psycopg2
 from pydantic import BaseModel
 from . import database
+from .accounting_import import parse_chart_xlsx
 from .ledger_import import parse_amount, parse_ledger_csv
 from .parsers import PARSERS, metadata, statement_presentation
 
@@ -100,6 +101,20 @@ class ManualMatchPayload(BaseModel):
 class ChartAccountPayload(BaseModel):
     code: str
     name: str
+    category_code: str | None = None
+    nature: str | None = None
+    treasury: str | None = None
+    tax_flag: bool = False
+    retention_certificate: str | None = None
+
+class ChartAccountUpdatePayload(BaseModel):
+    name: str
+    category_code: str | None = None
+    nature: str | None = None
+    treasury: str | None = None
+    tax_flag: bool = False
+    retention_certificate: str | None = None
+    active: bool = True
 
 class ThirdPartyPayload(BaseModel):
     identification_type: str
@@ -206,8 +221,34 @@ def get_accounting_config(request: Request):
 @app.post('/accounting/accounts')
 def create_chart_account(payload: ChartAccountPayload, request: Request):
     if not payload.code.strip() or not payload.name.strip(): raise HTTPException(422,'Código y nombre son obligatorios')
-    try: database.save_chart_account(request.state.user_id,payload.code,payload.name); return {'status':'saved'}
+    if payload.nature not in {None,'DB','CR'}: raise HTTPException(422,'La naturaleza debe ser DB o CR')
+    if payload.treasury not in {None,'C','P'}: raise HTTPException(422,'Tesorería debe ser C o P')
+    try: database.save_chart_account(request.state.user_id,payload.code,payload.name,payload.category_code,payload.nature,payload.treasury,payload.tax_flag,payload.retention_certificate); return {'status':'saved'}
     except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo guardar la cuenta: '+str(e).splitlines()[0][:160])
+
+@app.put('/accounting/accounts/{account_code}')
+def update_chart_account(account_code: str, payload: ChartAccountUpdatePayload, request: Request):
+    if not payload.name.strip(): raise HTTPException(422,'El nombre es obligatorio')
+    if payload.nature not in {None,'DB','CR'}: raise HTTPException(422,'La naturaleza debe ser DB o CR')
+    if payload.treasury not in {None,'C','P'}: raise HTTPException(422,'Tesorería debe ser C o P')
+    try:
+        database.update_chart_account(request.state.user_id,account_code,name=payload.name,category_code=payload.category_code,nature=payload.nature,treasury=payload.treasury,tax_flag=payload.tax_flag,retention_certificate=payload.retention_certificate,active=payload.active)
+        return {'status':'saved','code':account_code}
+    except ValueError as e: raise HTTPException(404,str(e))
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo editar la cuenta: '+str(e).splitlines()[0][:160])
+
+@app.post('/accounting/accounts/import')
+async def import_chart(request: Request, file: UploadFile = File(...)):
+    filename = (file.filename or '').lower()
+    if not filename.endswith('.xlsx'): raise HTTPException(400,'Selecciona un archivo .xlsx')
+    content = await file.read()
+    if len(content) > 15 * 1024 * 1024: raise HTTPException(413,'El Excel supera 15 MB')
+    try:
+        rows = parse_chart_xlsx(content)
+        result = database.import_chart_accounts(request.state.user_id,rows)
+        return {'status':'imported',**result}
+    except ValueError as e: raise HTTPException(422,str(e))
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo importar el PUC: '+str(e).splitlines()[0][:160])
 
 @app.post('/accounting/third-parties')
 def create_third_party(payload: ThirdPartyPayload, request: Request):

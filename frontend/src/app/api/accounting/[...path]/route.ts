@@ -22,3 +22,4 @@ async function forward(request: Request, context: Context) {
 
 export const GET = forward;
 export const POST = forward;
+export const PUT = forward;
