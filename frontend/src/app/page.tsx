@@ -1,6 +1,7 @@
 "use client";
 
 import ExcelJS from "exceljs";
+import { useRouter } from "next/navigation";
 import {
   ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, Building2, Check,
   ChevronDown, CircleAlert, FileSpreadsheet, FileText, Landmark, LoaderCircle,
@@ -52,6 +53,7 @@ function downloadBlob(name: string, blob: Blob) {
 }
 
 export default function Home() {
+  const router = useRouter();
   const [bank, setBank] = useState<Bank>("bancolombia");
   const [file, setFile] = useState<File | null>(null);
   const [result, setResult] = useState<ExtractResult | null>(null);
@@ -246,7 +248,7 @@ export default function Home() {
           <div className="hidden text-[11px] font-medium text-[#8b9690] xl:block">Área de trabajo <span className="mx-2 text-[#c4cbc6]">/</span> Extractos</div>
           <div className="ml-auto flex items-center gap-2.5">
             <div className="hidden items-center gap-2 rounded-full border border-[#e3e9e4] bg-white px-3 py-2 text-[11px] font-semibold text-[#68756d] sm:flex"><span className="size-1.5 rounded-full bg-[#36a275]" /> Procesamiento local</div>
-            <div className="grid size-9 place-items-center rounded-full bg-[#e6eee8] text-[11px] font-bold text-[#176b50]">FC</div>
+            <button onClick={async () => { await fetch("/api/auth/logout", { method: "POST" }); router.push("/login"); }} className="rounded-lg border border-[#e3e9e4] bg-white px-3 py-2 text-[11px] font-semibold text-[#526158] hover:bg-[#f7faf8]">Cerrar sesión</button>
           </div>
         </header>
 

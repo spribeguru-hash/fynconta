@@ -47,7 +47,20 @@ def _float(value):
     return float(value) if value is not None else None
 
 
-def save_statement(*, bank, filename, pdf_bytes, pages, transactions, summary, header, presentation, verification):
+def create_user(email: str, password_hash: str):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO fynconta.users(email,password_hash) VALUES (%s,%s) RETURNING id,email", (email,password_hash))
+        return cur.fetchone()
+
+
+def get_user_by_email(email: str):
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT id,email,password_hash FROM fynconta.users WHERE email=%s", (email,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def save_statement(*, owner_id, bank, filename, pdf_bytes, pages, transactions, summary, header, presentation, verification):
     pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
     start = parse_date(header.get("period_start"))
     end = parse_date(header.get("period_end"))
@@ -55,13 +68,13 @@ def save_statement(*, bank, filename, pdf_bytes, pages, transactions, summary, h
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
             """INSERT INTO fynconta.bank_statements
-               (bank,source_filename,source_sha256,customer_name,account_number,account_type,branch,
+               (owner_id,bank,source_filename,source_sha256,customer_name,account_number,account_type,branch,
                 period_start,period_end,opening_balance,total_credits,total_debits,closing_balance,
                 page_count,movement_count,summary,header,presentation,verification,extraction_status)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (bank,source_sha256) DO NOTHING RETURNING id""",
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               ON CONFLICT DO NOTHING RETURNING id""",
             (
-                bank, filename, pdf_hash, header.get("customer"), header.get("account"),
+                owner_id, bank, filename, pdf_hash, header.get("customer"), header.get("account"),
                 header.get("account_type"), header.get("branch"), start, end,
                 summary.get("saldo anterior"), summary.get("total abonos"), summary.get("total cargos"),
                 summary.get("saldo actual"), pages, len(transactions), Json(summary), Json(header),
@@ -90,12 +103,15 @@ def save_statement(*, bank, filename, pdf_bytes, pages, transactions, summary, h
             )
             cur.execute("INSERT INTO fynconta.reconciliations (statement_id) VALUES (%s) ON CONFLICT (statement_id) DO NOTHING", (statement_id,))
         else:
-            cur.execute("SELECT id FROM fynconta.bank_statements WHERE bank=%s AND source_sha256=%s", (bank, pdf_hash))
-            statement_id, duplicate = cur.fetchone()[0], True
+            cur.execute("SELECT id FROM fynconta.bank_statements WHERE owner_id=%s AND bank=%s AND source_sha256=%s", (owner_id, bank, pdf_hash))
+            existing = cur.fetchone()
+            if not existing:
+                raise RuntimeError("No se pudo guardar el extracto")
+            statement_id, duplicate = existing[0], True
     return {"statement_id": statement_id, "already_saved": duplicate}
 
 
-def list_statements():
+def list_statements(owner_id):
     with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
             """SELECT s.id,s.bank,s.source_filename,s.customer_name,s.account_number,s.account_type,
@@ -103,14 +119,14 @@ def list_statements():
                       s.extraction_status,s.created_at,r.status AS reconciliation_status
                FROM fynconta.bank_statements s
                LEFT JOIN fynconta.reconciliations r ON r.statement_id=s.id
-               ORDER BY s.created_at DESC,s.id DESC"""
+               WHERE s.owner_id=%s ORDER BY s.created_at DESC,s.id DESC""", (owner_id,)
         )
         return [dict(row) for row in cur.fetchall()]
 
 
-def get_statement(statement_id: int):
+def get_statement(statement_id: int, owner_id):
     with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute("SELECT * FROM fynconta.bank_statements WHERE id=%s", (statement_id,))
+        cur.execute("SELECT * FROM fynconta.bank_statements WHERE id=%s AND owner_id=%s", (statement_id, owner_id))
         statement = cur.fetchone()
         if not statement:
             return None
@@ -125,7 +141,7 @@ def get_statement(statement_id: int):
         return statement
 
 
-def save_ledger_import(*, filename, file_bytes, account_number, opening_balance, closing_balance, rows):
+def save_ledger_import(*, owner_id, filename, file_bytes, account_number, opening_balance, closing_balance, rows):
     dates = [row["entry_date"] for row in rows]
     start, end = (min(dates), max(dates)) if dates else (None, None)
     file_hash = hashlib.sha256(file_bytes).hexdigest()
@@ -137,18 +153,18 @@ def save_ledger_import(*, filename, file_bytes, account_number, opening_balance,
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
             """INSERT INTO fynconta.ledger_imports
-               (source_filename,source_sha256,account_number,period_start,period_end,opening_balance,closing_balance,row_count,import_status)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (account_number,source_sha256) DO NOTHING RETURNING id""",
-            (filename, file_hash, account_number, start, end, opening_balance, closing_balance, len(rows), import_status),
+               (owner_id,source_filename,source_sha256,account_number,period_start,period_end,opening_balance,closing_balance,row_count,import_status)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               ON CONFLICT DO NOTHING RETURNING id""",
+            (owner_id, filename, file_hash, account_number, start, end, opening_balance, closing_balance, len(rows), import_status),
         )
         inserted = cur.fetchone()
         if not inserted:
             cur.execute(
                 """UPDATE fynconta.ledger_imports SET source_filename=%s,period_start=%s,period_end=%s,
                           opening_balance=%s,closing_balance=%s,row_count=%s,import_status=%s
-                   WHERE account_number=%s AND source_sha256=%s RETURNING id,row_count""",
-                (filename, start, end, opening_balance, closing_balance, len(rows), import_status, account_number, file_hash),
+                   WHERE owner_id=%s AND account_number=%s AND source_sha256=%s RETURNING id,row_count""",
+                (filename, start, end, opening_balance, closing_balance, len(rows), import_status, owner_id, account_number, file_hash),
             )
             import_id, existing_count = cur.fetchone()
             return {
@@ -182,14 +198,14 @@ def _norm(value):
     return re.sub(r"[^a-z0-9]", "", value)
 
 
-def reconcile_statement(statement_id: int, date_tolerance_days: int = 3):
+def reconcile_statement(statement_id: int, owner_id, date_tolerance_days: int = 3):
     if date_tolerance_days < 0 or date_tolerance_days > 15:
         raise ValueError("La tolerancia debe estar entre 0 y 15 días")
     with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
             """SELECT s.*,r.id AS reconciliation_id FROM fynconta.bank_statements s
-               JOIN fynconta.reconciliations r ON r.statement_id=s.id WHERE s.id=%s FOR UPDATE OF r""",
-            (statement_id,),
+               JOIN fynconta.reconciliations r ON r.statement_id=s.id WHERE s.id=%s AND s.owner_id=%s FOR UPDATE OF r""",
+            (statement_id, owner_id),
         )
         statement = cur.fetchone()
         if not statement:
@@ -199,14 +215,14 @@ def reconcile_statement(statement_id: int, date_tolerance_days: int = 3):
             raise ValueError("El extracto no tiene número de cuenta; revisa el encabezado antes de conciliar")
         recon_id = statement["reconciliation_id"]
         import_filter = ""
-        import_params = [account]
+        import_params = [owner_id, account]
         if statement["period_start"] and statement["period_end"]:
             import_filter = "AND period_start <= %s AND period_end >= %s"
             import_params.extend((statement["period_end"], statement["period_start"]))
         cur.execute(
             f"""SELECT id,opening_balance,closing_balance,period_start,period_end
                 FROM fynconta.ledger_imports
-                WHERE account_number=%s {import_filter}
+                WHERE owner_id=%s AND account_number=%s {import_filter}
                 ORDER BY created_at DESC,id DESC LIMIT 1""",
             import_params,
         )
@@ -381,7 +397,7 @@ def reconcile_statement(statement_id: int, date_tolerance_days: int = 3):
         }
 
 
-def add_manual_match(reconciliation_id: int, bank_movement_id: int, ledger_entry_id: int):
+def add_manual_match(reconciliation_id: int, bank_movement_id: int, ledger_entry_id: int, owner_id):
     with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
             """SELECT r.statement_id,s.account_number,bm.credit_amount,bm.debit_amount,
@@ -389,16 +405,16 @@ def add_manual_match(reconciliation_id: int, bank_movement_id: int, ledger_entry
                FROM fynconta.reconciliations r
                JOIN fynconta.bank_statements s ON s.id=r.statement_id
                JOIN fynconta.bank_movements bm ON bm.statement_id=s.id
-               WHERE r.id=%s AND bm.id=%s""",
-            (reconciliation_id, bank_movement_id),
+               WHERE r.id=%s AND bm.id=%s AND s.owner_id=%s""",
+            (reconciliation_id, bank_movement_id, owner_id),
         )
         bank_row = cur.fetchone()
         if not bank_row:
             raise ValueError("El movimiento bancario no pertenece a esta conciliación")
         cur.execute(
             """SELECT le.signed_amount,le.entry_date,le.reference,le.description,li.account_number FROM fynconta.ledger_entries le
-               JOIN fynconta.ledger_imports li ON li.id=le.import_id WHERE le.id=%s""",
-            (ledger_entry_id,),
+               JOIN fynconta.ledger_imports li ON li.id=le.import_id WHERE le.id=%s AND li.owner_id=%s""",
+            (ledger_entry_id, owner_id),
         )
         ledger_row = cur.fetchone()
         if not ledger_row:

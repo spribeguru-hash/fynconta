@@ -1,8 +1,14 @@
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 import hmac
+import base64
+import hashlib
+import json
+import re
+import secrets
+import time
 import os
 import pymupdf
 import psycopg2
@@ -25,7 +31,67 @@ async def protect_backend(request, call_next):
             return Response('Autenticación requerida', status_code=401)
     elif os.getenv('RENDER'):
         return Response('Backend authentication is not configured', status_code=503)
+    if request.url.path not in {'/auth/register', '/auth/login'}:
+        user_id = request.headers.get('x-fynconta-user-id', '')
+        if not user_id.isdigit() or int(user_id) < 1:
+            return Response('Inicio de sesión requerido', status_code=401)
+        request.state.user_id = int(user_id)
     return await call_next(request)
+
+
+def _session_secret():
+    return os.getenv('FYNCONTA_SESSION_SECRET') or os.getenv('FYNCONTA_BACKEND_TOKEN') or ''
+
+
+def _issue_session(user_id: int, email: str):
+    secret = _session_secret()
+    if not secret:
+        raise HTTPException(503, 'Autenticación no configurada')
+    payload = base64.urlsafe_b64encode(json.dumps({'sub': user_id, 'email': email, 'exp': int(time.time()) + 7 * 86400}, separators=(',', ':')).encode()).decode().rstrip('=')
+    signature = base64.urlsafe_b64encode(hmac.new(secret.encode(), payload.encode(), hashlib.sha256).digest()).decode().rstrip('=')
+    return payload + '.' + signature
+
+
+def _password_hash(password: str):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 310_000)
+    return 'pbkdf2_sha256$310000$' + base64.urlsafe_b64encode(salt).decode() + '$' + base64.urlsafe_b64encode(digest).decode()
+
+
+def _password_valid(password: str, stored: str):
+    try:
+        kind, iterations, salt, expected = stored.split('$')
+        actual = hashlib.pbkdf2_hmac('sha256', password.encode(), base64.urlsafe_b64decode(salt), int(iterations))
+        return kind == 'pbkdf2_sha256' and hmac.compare_digest(base64.urlsafe_b64encode(actual).decode(), expected)
+    except (ValueError, TypeError):
+        return False
+
+
+class AuthPayload(BaseModel):
+    email: str
+    password: str
+
+
+@app.post('/auth/register')
+def register(payload: AuthPayload):
+    email = payload.email.strip().lower()
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise HTTPException(422, 'Ingresa un correo válido')
+    if len(payload.password) < 10 or len(payload.password) > 128:
+        raise HTTPException(422, 'La contraseña debe tener entre 10 y 128 caracteres')
+    try:
+        user_id, saved_email = database.create_user(email, _password_hash(payload.password))
+    except psycopg2.errors.UniqueViolation:
+        raise HTTPException(409, 'Ya existe una cuenta con este correo') from None
+    return {'token': _issue_session(user_id, saved_email), 'user': {'id': user_id, 'email': saved_email}}
+
+
+@app.post('/auth/login')
+def login(payload: AuthPayload):
+    user = database.get_user_by_email(payload.email.strip().lower())
+    if not user or not _password_valid(payload.password, user['password_hash']):
+        raise HTTPException(401, 'Correo o contraseña incorrectos')
+    return {'token': _issue_session(user['id'], user['email']), 'user': {'id': user['id'], 'email': user['email']}}
 
 class ManualMatchPayload(BaseModel):
     bank_movement_id:int
@@ -35,7 +101,7 @@ app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 @app.get('/',response_class=HTMLResponse)
 def home(): return (ROOT/'static'/'index.html').read_text(encoding='utf-8')
 @app.post('/upload')
-async def upload(file:UploadFile=File(...), bank:str=Form(...)):
+async def upload(request: Request, file:UploadFile=File(...), bank:str=Form(...)):
     if bank not in PARSERS: raise HTTPException(400,'Banco no válido')
     if not file.filename.lower().endswith('.pdf'): raise HTTPException(400,'Selecciona un archivo PDF')
     data=await file.read()
@@ -88,7 +154,7 @@ async def upload(file:UploadFile=File(...), bank:str=Form(...)):
         verification={'status':'extraccion_completa' if complete else 'revisar_extraccion','complete':complete,'checks':checks,'movement_count':len(tx),'expected_movement_count':expected_count,'pages_with_text':page_count,'total_pages':len(doc),'summary_fields_found':len(summary),'summary_fields_expected':4,'missing_header_fields':missing_header,'ending_balance_extracted':ending_balance,'ending_balance_statement':closing,'net_change_difference':flow_difference}
         persistence={'status':'not_saved','reason':'No se pudo conectar con PostgreSQL.'}
         try:
-            persistence=database.save_statement(bank=bank,filename=file.filename,pdf_bytes=data,pages=len(doc),transactions=tx,summary=summary,header=header,presentation=presentation,verification=verification)
+            persistence=database.save_statement(owner_id=request.state.user_id,bank=bank,filename=file.filename,pdf_bytes=data,pages=len(doc),transactions=tx,summary=summary,header=header,presentation=presentation,verification=verification)
             persistence={'status':'saved','detail':'Extracto guardado.' if not persistence['already_saved'] else 'Este mismo PDF ya estaba guardado.',**persistence}
         except (psycopg2.Error, RuntimeError, OSError) as db_error:
             persistence={'status':'not_saved','reason':str(db_error).splitlines()[0][:240]}
@@ -102,19 +168,19 @@ async def upload(file:UploadFile=File(...), bank:str=Form(...)):
 def health(): return {'status':'ok'}
 
 @app.get('/statements')
-def statements():
-    try: return {'statements':database.list_statements()}
+def statements(request: Request):
+    try: return {'statements':database.list_statements(request.state.user_id)}
     except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo consultar PostgreSQL: '+str(e).splitlines()[0][:180])
 
 @app.get('/statements/{statement_id}')
-def statement(statement_id:int):
-    try: item=database.get_statement(statement_id)
+def statement(statement_id:int, request: Request):
+    try: item=database.get_statement(statement_id, request.state.user_id)
     except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo consultar PostgreSQL: '+str(e).splitlines()[0][:180])
     if item is None: raise HTTPException(404,'Extracto no encontrado')
     return {'statement_id':item['id'],'bank':item['bank'],'filename':item['source_filename'],'pages':item['page_count'],'count':item['movement_count'],'transactions':item['transactions'],'summary':item['summary'],'header':item['header'],'presentation':item['presentation'],'verification':item['verification'],'persistence':{'status':'saved','statement_id':item['id']}}
 
 @app.post('/ledger/import')
-async def import_ledger(file:UploadFile=File(...),account_number:str=Form(...),opening_balance:str=Form(''),closing_balance:str=Form('')):
+async def import_ledger(request: Request,file:UploadFile=File(...),account_number:str=Form(...),opening_balance:str=Form(''),closing_balance:str=Form('')):
     if not file.filename.lower().endswith('.csv'): raise HTTPException(400,'Selecciona un archivo CSV con los movimientos contables')
     content=await file.read()
     if len(content)>25*1024*1024: raise HTTPException(413,'El CSV supera 25 MB')
@@ -123,24 +189,24 @@ async def import_ledger(file:UploadFile=File(...),account_number:str=Form(...),o
         rows=parse_ledger_csv(content)
         opening=float(parse_amount(opening_balance)) if opening_balance.strip() else None
         closing=float(parse_amount(closing_balance)) if closing_balance.strip() else None
-        result=database.save_ledger_import(filename=file.filename,file_bytes=content,account_number=account_number.strip(),opening_balance=opening,closing_balance=closing,rows=rows)
+        result=database.save_ledger_import(owner_id=request.state.user_id,filename=file.filename,file_bytes=content,account_number=account_number.strip(),opening_balance=opening,closing_balance=closing,rows=rows)
         return {'status':'imported',**result}
     except ValueError as e: raise HTTPException(422,str(e))
     except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo guardar la importación: '+str(e).splitlines()[0][:180])
 
 @app.post('/statements/{statement_id}/reconcile')
-def run_reconciliation(statement_id:int,date_tolerance_days:int=3):
-    try: result=database.reconcile_statement(statement_id,date_tolerance_days)
+def run_reconciliation(statement_id:int,request: Request,date_tolerance_days:int=3):
+    try: result=database.reconcile_statement(statement_id,request.state.user_id,date_tolerance_days)
     except ValueError as e: raise HTTPException(409,str(e))
     except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo conciliar: '+str(e).splitlines()[0][:180])
     if result is None: raise HTTPException(404,'Extracto no encontrado')
     return result
 
 @app.post('/reconciliations/{reconciliation_id}/match')
-def manual_match(reconciliation_id:int,payload:ManualMatchPayload):
+def manual_match(reconciliation_id:int,payload:ManualMatchPayload,request: Request):
     try:
-        statement_id=database.add_manual_match(reconciliation_id,payload.bank_movement_id,payload.ledger_entry_id)
-        result=database.reconcile_statement(statement_id)
+        statement_id=database.add_manual_match(reconciliation_id,payload.bank_movement_id,payload.ledger_entry_id,request.state.user_id)
+        result=database.reconcile_statement(statement_id,request.state.user_id)
     except ValueError as e: raise HTTPException(409,str(e))
     except psycopg2.errors.UniqueViolation: raise HTTPException(409,'Uno de esos movimientos ya está conciliado')
     except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudo guardar el cruce manual: '+str(e).splitlines()[0][:180])

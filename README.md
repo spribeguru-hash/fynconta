@@ -9,6 +9,7 @@ FynConta/
 ├── app/                         # API FastAPI y parsers por banco
 ├── database/schema.sql          # Migración SQL inicial del esquema fynconta
 ├── database/0002_reconciliation_data.sql # Campos adicionales para conciliación
+├── database/0003_user_accounts.sql # Cuentas y separación de datos por usuario
 ├── frontend/                    # Next.js 16, React 19 y Tailwind CSS 4
 │   └── src/app/                  # Dashboard y ruta proxy /api/upload
 ├── Plus_Jakarta_Sans/            # Archivos de la tipografía suministrada
@@ -37,14 +38,14 @@ npm run dev
 
 Visita <http://127.0.0.1:3000>. FastAPI mantiene su documentación en <http://127.0.0.1:8000/docs>. El proxy de Next usa `http://127.0.0.1:8000` por defecto; se puede cambiar con `FYNCONTA_API_URL`.
 
-Para despliegue local con login, copia `.env.example` a `.env` y configura `FYNCONTA_USERNAME` y `FYNCONTA_PASSWORD`. La API valida además `FYNCONTA_BACKEND_TOKEN` cuando se configura.
+La primera visita muestra el inicio de sesión. Cada persona puede crear su cuenta con correo y contraseña (mínimo 10 caracteres); no se solicita código ni enlace de verificación. Las sesiones duran 7 días y se guardan en una cookie `HttpOnly`. No existe recuperación de contraseña por correo todavía.
 
 ## Despliegue en Render
 
-`render.yaml` define dos servicios web en Ohio: FastAPI (`fynconta-api`) y Next.js (`fynconta-dashboard`). El dashboard requiere autenticación HTTP Basic; la API también valida un token interno. Al crear el Blueprint, configura estos secretos en los servicios indicados:
+`render.yaml` define dos servicios web en Ohio: FastAPI (`fynconta-api`) y Next.js (`fynconta-dashboard`). El dashboard usa registro e inicio de sesión; la API valida un token interno. Configura estos secretos:
 
 - API: `DATABASE_URL` (con SSL requerido) y `FYNCONTA_BACKEND_TOKEN`.
-- Dashboard: el mismo `FYNCONTA_BACKEND_TOKEN`, más `FYNCONTA_USERNAME` y `FYNCONTA_PASSWORD`.
+- Dashboard: el mismo `FYNCONTA_BACKEND_TOKEN`. Para firmar sesiones con una clave independiente, configura también el mismo `FYNCONTA_SESSION_SECRET` en ambos servicios; si se omite, se usa el token interno.
 
 La API aplica las migraciones pendientes al arrancar. No se incluyen `.env` ni extractos PDF en el repositorio; `.gitignore` los excluye.
 
@@ -58,7 +59,7 @@ npm run db:migrate
 npm run db:migrate:status
 ```
 
-El comando `upgrade` aplica las migraciones pendientes de forma transaccional y las registra en `fynconta.schema_migrations`. Es seguro repetirlo. Las tablas se crean dentro del esquema aislado `fynconta`; no elimina ni modifica tablas de otros esquemas.
+El comando `upgrade` aplica las migraciones pendientes de forma transaccional y las registra en `fynconta.schema_migrations`. Es seguro repetirlo. Las tablas se crean dentro del esquema aislado `fynconta`; no elimina ni modifica tablas de otros esquemas. La migración de usuarios conserva los extractos anteriores sin asignarlos a una persona automáticamente; para seguridad, quedan fuera de las cuentas nuevas hasta una asignación administrativa.
 
 Para cruzar registros internos, importa un CSV con columnas `Fecha`, `Descripción` y `Valor` firmado (débitos negativos, créditos positivos), o `Fecha`, `Descripción`, `Débito` y `Crédito`. `Referencia`/`Documento` es opcional. La conciliación compara cuenta, valor y fecha (±3 días); si hay más de un candidato equivalente, lo deja pendiente para revisión manual. Los ajustes bancarios quedan como propuestas pendientes; no se contabilizan sin aprobación.
 

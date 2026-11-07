@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS = [
     ("0001_initial", ROOT / "database" / "schema.sql"),
     ("0002_reconciliation_data", ROOT / "database" / "0002_reconciliation_data.sql"),
+    ("0003_user_accounts", ROOT / "database" / "0003_user_accounts.sql"),
 ]
 
 

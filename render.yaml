@@ -30,9 +30,5 @@ services:
         value: https://fynconta-api.onrender.com
       - key: FYNCONTA_BACKEND_TOKEN
         sync: false
-      - key: FYNCONTA_USERNAME
-        sync: false
-      - key: FYNCONTA_PASSWORD
-        sync: false
       - key: NODE_VERSION
         value: 22.16.0
