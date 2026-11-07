@@ -302,10 +302,16 @@ def post_accounting_proposal(proposal_id: int, request: Request):
 def post_pending_accounting_proposals(statement_id: int, request: Request):
     try:
         posting = database.post_pending_adjustments(request.state.user_id,statement_id)
-        reconciliation = database.reconcile_statement(statement_id,request.state.user_id)
-        return {'posting':posting,'reconciliation':reconciliation}
+        return {'posting':posting}
     except ValueError as e: raise HTTPException(409,str(e))
     except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudieron generar los asientos: '+str(e).splitlines()[0][:160])
+
+@app.post('/statements/{statement_id}/reconcile-all')
+def reconcile_all_statement_movements(statement_id: int, request: Request):
+    try: result=database.reconcile_all_movements(request.state.user_id,statement_id)
+    except (psycopg2.Error,RuntimeError,OSError) as e: raise HTTPException(503,'No se pudieron marcar los movimientos: '+str(e).splitlines()[0][:160])
+    if result is None: raise HTTPException(404,'Extracto no encontrado')
+    return result
 
 @app.get('/statements')
 def statements(request: Request):

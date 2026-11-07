@@ -22,18 +22,7 @@ type ExtractResult = {
   persistence?: { status: string; statement_id?: number; already_saved?: boolean; detail?: string; reason?: string };
   reconciliation?: { status: string; statement_id?: number; reason?: string };
 };
-type ReconciliationResult = {
-  reconciliation_id: number; statement_id: number; status: string; matches: number; automatic_matches_this_run: number;
-  unmatched_bank_count: number; unmatched_ledger_count: number; bank_closing_balance: number | null;
-  bank_opening_balance: number | null; bank_movement_total: number; bank_calculated_closing_balance: number | null; bank_rollforward_difference: number | null;
-  book_opening_balance: number | null; book_movement_total: number; book_calculated_closing_balance: number | null; book_rollforward_difference: number | null;
-  book_closing_balance: number | null; opening_balance_difference: number | null; difference: number | null;
-  balance_checks: Record<string, boolean | null>;
-  matched_pairs: { bank_movement_id: number; bank_date: string | null; bank_description: string; bank_reference: string; debit_amount: number; credit_amount: number; book_date: string; book_description: string; book_reference: string; signed_amount: number; match_method: "automatic" | "manual"; confidence: number }[];
-  unmatched_bank: { id: number; raw_date: string; movement_date?: string | null; document_reference?: string; description: string; debit_amount: number; credit_amount: number }[];
-  unmatched_ledger: { id: number; entry_date: string; description: string; reference?: string; signed_amount: number }[];
-  adjustment_proposals: { id: number; description: string; amount: number; status: string; posting_status?: string; accounting_document_number?: string | null; document_type?: string | null }[];
-};
+type StatementWorkflow = { status?: string; movements_reconciled?: number; difference?: number | null; posting?: { generated: number; pending: number; processed?: number; details?: unknown[] } };
 type StatementListItem = { id: number; bank: Bank; source_filename: string; customer_name: string | null; period_start: string | null; period_end: string | null; movement_count: number; reconciliation_status: string | null };
 
 const banks: { id: Bank; label: string; monogram: string; tone: string }[] = [
@@ -44,23 +33,6 @@ const banks: { id: Bank; label: string; monogram: string; tone: string }[] = [
 const money = (value: number | null | undefined) => value == null ? "—" : new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
 const fmtNumber = (value: number) => new Intl.NumberFormat("es-CO", { maximumFractionDigits: 2 }).format(value);
 const bankLabel = (id: Bank) => banks.find((bank) => bank.id === id)?.label ?? id;
-const postingStatusLabel = (status?: string) => ({ pending_extraction_review: "validar extracto", pending_rule: "sin regla", ambiguous_rule: "regla ambigua", pending_approval: "requiere revisión", pending_bank_account: "falta configurar banco", pending_account: "falta cuenta PUC", pending_third_party: "falta tercero", pending_date: "falta fecha", pending_zero_amount: "valor cero", posted: "contabilizado" } as Record<string, string>)[status ?? ""] ?? status ?? "pendiente";
-
-function getManualCandidates(
-  movement: ReconciliationResult["unmatched_bank"][number],
-  entries: ReconciliationResult["unmatched_ledger"],
-) {
-  const signed = movement.credit_amount - movement.debit_amount;
-  const bankDate = movement.movement_date ? new Date(`${movement.movement_date}T00:00:00`).getTime() : NaN;
-  const bankReference = (movement.document_reference ?? "").toLocaleLowerCase("es").replace(/[^a-z0-9]/g, "");
-  return entries.filter((entry) => {
-    if (Math.abs(entry.signed_amount - signed) > 0.01) return false;
-    if (bankDate && Math.abs(bankDate - new Date(`${entry.entry_date}T00:00:00`).getTime()) > 3 * 86400000) return false;
-    const ledgerReference = (entry.reference ?? "").toLocaleLowerCase("es").replace(/[^a-z0-9]/g, "");
-    return !(bankReference && ledgerReference && bankReference !== ledgerReference);
-  });
-}
-
 function downloadBlob(name: string, blob: Blob) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -78,15 +50,10 @@ export default function Home() {
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
-  const [ledgerFile, setLedgerFile] = useState<File | null>(null);
-  const [ledgerAccount, setLedgerAccount] = useState("");
-  const [ledgerOpening, setLedgerOpening] = useState("");
-  const [ledgerClosing, setLedgerClosing] = useState("");
   const [accountingBusy, setAccountingBusy] = useState(false);
   const [accountingError, setAccountingError] = useState("");
   const [accountingNotice, setAccountingNotice] = useState("");
-  const [reconciliation, setReconciliation] = useState<ReconciliationResult | null>(null);
-  const [manualSelections, setManualSelections] = useState<Record<number, string>>({});
+  const [workflow, setWorkflow] = useState<StatementWorkflow | null>(null);
   const [history, setHistory] = useState<StatementListItem[]>([]);
   const [historyError, setHistoryError] = useState("");
   const [error, setError] = useState("");
@@ -130,8 +97,7 @@ export default function Home() {
       const response = await fetch(`/api/statements/${id}`, { cache: "no-store" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail ?? "No se pudo cargar el extracto.");
-      setResult(data as ExtractResult); setBank(data.bank); setLedgerAccount(data.header?.account ?? "");
-      setReconciliation(null); setManualSelections({}); setLedgerFile(null); setLedgerOpening(""); setLedgerClosing("");
+      setResult(data as ExtractResult); setBank(data.bank); setWorkflow(null); setAccountingError(""); setAccountingNotice("");
       setQuery(""); setPage(1);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "No se pudo cargar el extracto."); }
     finally { setBusy(false); }
@@ -158,8 +124,7 @@ export default function Home() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail ?? "No se pudo leer el extracto.");
       setResult(data as ExtractResult);
-      setLedgerAccount(data.header?.account ?? "");
-      setLedgerFile(null); setLedgerOpening(""); setLedgerClosing(""); setReconciliation(null); setManualSelections({}); setAccountingError("");
+      setWorkflow(null); setAccountingError(""); setAccountingNotice("");
       setQuery(""); setPage(1);
       void loadHistory();
     } catch (cause) {
@@ -167,45 +132,21 @@ export default function Home() {
     } finally { setBusy(false); }
   }
 
-  async function importAndReconcile() {
-    if (!result?.persistence?.statement_id) { setAccountingError("El extracto no está guardado en PostgreSQL. Revisa la conexión y procésalo de nuevo."); return; }
-    if (!ledgerFile) { setAccountingError("Selecciona el CSV con los movimientos de contabilidad."); return; }
-    if (!ledgerAccount.trim()) { setAccountingError("Indica el número de la cuenta que se va a conciliar."); return; }
-    if (!ledgerOpening.trim() || !ledgerClosing.trim()) { setAccountingError("Indica los saldos inicial y final contables para verificar la fórmula completa."); return; }
-    setAccountingBusy(true); setAccountingError(""); setReconciliation(null);
-    try {
-      const form = new FormData();
-      form.append("file", ledgerFile); form.append("account_number", ledgerAccount.trim());
-      form.append("opening_balance", ledgerOpening); form.append("closing_balance", ledgerClosing);
-      const periodYear = result.header.period_start?.match(/\b(20\d{2})\b/)?.[1] ?? result.header.period_end?.match(/\b(20\d{2})\b/)?.[1];
-      if (periodYear) form.append("period_year", periodYear);
-      const imported = await fetch("/api/ledger/import", { method: "POST", body: form });
-      const importResult = await imported.json();
-      if (!imported.ok) throw new Error(importResult.detail ?? "No se pudo importar la contabilidad.");
-      const response = await fetch(`/api/statements/${result.persistence.statement_id}/reconcile?date_tolerance_days=3`, { method: "POST" });
-      const data = await response.json();
-      if (!response.ok) throw new Error(`CSV importado (${importResult.row_count} registros), pero no se pudo conciliar: ${data.detail ?? "Error del servidor"}`);
-      setReconciliation(data as ReconciliationResult);
-    } catch (cause) {
-      setAccountingError(cause instanceof Error ? cause.message : "No se pudo completar la conciliación.");
-    } finally { setAccountingBusy(false); }
-  }
-
   async function reconcileAll() {
     const statementId = result?.persistence?.statement_id;
-    if (!statementId || !reconciliation) {
-      setAccountingError("Primero importa el CSV contable para poder cruzar ambos registros.");
+    if (!statementId) {
+      setAccountingError("El extracto debe quedar guardado antes de conciliarlo. Revisa la conexión con PostgreSQL.");
       return;
     }
     setAccountingBusy(true); setAccountingError(""); setAccountingNotice("");
     try {
-      const response = await fetch(`/api/statements/${statementId}/reconcile?date_tolerance_days=3`, { method: "POST" });
+      const response = await fetch(`/api/statements/${statementId}/reconcile-all`, { method: "POST" });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.detail ?? "No se pudo ejecutar el cruce.");
-      setReconciliation(data as ReconciliationResult);
+      if (!response.ok) throw new Error(data.detail ?? "No se pudo conciliar el extracto.");
+      setWorkflow((current) => ({ ...current, ...data }));
       setAccountingNotice(data.status === "reconciled"
-        ? "Conciliación completa: movimientos y saldos coinciden."
-        : `Cruce actualizado: ${data.matches} coincidencias; revisa los pendientes y las diferencias.`);
+        ? `${data.movements_reconciled} movimientos verificados · saldo calculado ${money(data.calculated_closing_balance)} coincide con el extracto.`
+        : `Se verificaron ${data.movements_reconciled} movimientos, pero la fórmula no cuadra. Diferencia: ${money(data.difference)}; saldo calculado: ${money(data.calculated_closing_balance)} · saldo del extracto: ${money(data.closing_balance)}.`);
     } catch (cause) {
       setAccountingError(cause instanceof Error ? cause.message : "No se pudo ejecutar el cruce.");
     } finally { setAccountingBusy(false); }
@@ -213,38 +154,19 @@ export default function Home() {
 
   async function generatePendingEntries() {
     const statementId = result?.persistence?.statement_id;
-    const eligible = reconciliation?.adjustment_proposals.filter((item) => item.status !== "posted" && item.status !== "rejected").length ?? 0;
-    if (!statementId || !reconciliation || eligible === 0) return;
-    if (!window.confirm(`Se intentarán generar hasta ${eligible} asientos para movimientos bancarios pendientes, usando las reglas PUC configuradas. ¿Continuar?`)) return;
+    if (!statementId) { setAccountingError("El extracto debe quedar guardado antes de generar asientos."); return; }
+    if (!window.confirm(`Se procesarán los ${result?.count ?? 0} movimientos del extracto con las reglas PUC y terceros configurados. ¿Continuar?`)) return;
     setAccountingBusy(true); setAccountingError(""); setAccountingNotice("");
     try {
       const response = await fetch(`/api/accounting/statements/${statementId}/post-pending`, { method: "POST" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail ?? "No se pudieron generar los asientos.");
-      setReconciliation(data.reconciliation as ReconciliationResult);
       const posting = data.posting as { generated: number; pending: number };
+      setWorkflow((current) => ({ ...current, posting }));
       setAccountingNotice(`${posting.generated} asientos generados${posting.pending ? ` · ${posting.pending} requieren completar regla, cuenta, tercero o datos` : ""}.`);
     } catch (cause) {
       setAccountingError(cause instanceof Error ? cause.message : "No se pudieron generar los asientos.");
     } finally { setAccountingBusy(false); }
-  }
-
-  async function matchManually(bankMovementId: number) {
-    if (!reconciliation) return;
-    const ledgerEntryId = Number(manualSelections[bankMovementId]);
-    if (!ledgerEntryId) return;
-    setAccountingBusy(true); setAccountingError("");
-    try {
-      const response = await fetch(`/api/reconciliations/${reconciliation.reconciliation_id}/match`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bank_movement_id: bankMovementId, ledger_entry_id: ledgerEntryId }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail ?? "No se pudo guardar el cruce manual.");
-      setReconciliation(data as ReconciliationResult);
-      setManualSelections((current) => { const next = { ...current }; delete next[bankMovementId]; return next; });
-    } catch (cause) { setAccountingError(cause instanceof Error ? cause.message : "No se pudo guardar el cruce manual."); }
-    finally { setAccountingBusy(false); }
   }
 
   function exportCsv() {
@@ -368,49 +290,16 @@ export default function Home() {
 
           <section className="mb-4 overflow-hidden rounded-2xl border border-[#e5eae6] bg-white shadow-[0_1px_2px_rgba(20,40,30,.025)]">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e9edeb] bg-[#fcfdfc] px-4 py-3">
-              <div><h2 className="text-[12px] font-bold text-[#34443b]">Conciliación contable</h2><p className="mt-1 text-[10px] text-[#7c8881]">Cruza este extracto con los registros internos de la misma cuenta.</p></div>
-              {result.persistence?.status === "saved" ? <span className="rounded-full bg-[#edf6f1] px-2.5 py-1 text-[9px] font-bold text-[#176b50]">Guardado en PostgreSQL · #{result.persistence.statement_id}</span> : <span className="rounded-full bg-amber-50 px-2.5 py-1 text-[9px] font-bold text-amber-800">Extracto no persistido</span>}
+              <div><h2 className="text-[12px] font-bold text-[#34443b]">Conciliación del extracto</h2><p className="mt-1 text-[10px] text-[#7c8881]">Valida el saldo del banco y genera comprobantes para sus movimientos.</p></div>
+              {result.persistence?.status === "saved" ? <span className="rounded-full bg-[#edf6f1] px-2.5 py-1 text-[9px] font-bold text-[#176b50]">Extracto guardado · #{result.persistence.statement_id}</span> : <span className="rounded-full bg-amber-50 px-2.5 py-1 text-[9px] font-bold text-amber-800">Guarda el extracto para habilitar acciones</span>}
             </div>
-            {result.persistence?.status !== "saved" && <div className="mx-4 mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[10px] leading-5 text-amber-900">
-              <b>No se puede conciliar todavía.</b> {result.persistence?.reason ?? "El PDF no quedó guardado."} Abre <a className="font-bold underline" href="https://fynconta-dashboard.onrender.com">FynConta en Render</a> y procesa el extracto allí; esta pestaña local necesita que PostgreSQL remoto acepte la conexión.
-            </div>}
-            <div className="grid gap-3 p-4 md:grid-cols-2 xl:grid-cols-[1.3fr_1fr_1fr_1fr_auto] xl:items-end">
-              <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Archivo contable CSV</span><input type="file" accept=".csv,text/csv" onChange={(e) => setLedgerFile(e.target.files?.[0] ?? null)} className="block h-10 w-full rounded-lg border border-[#e5eae6] bg-white px-2 py-2 text-[10px] text-[#68756d] file:mr-2 file:rounded-md file:border-0 file:bg-[#edf6f1] file:px-2 file:py-1 file:text-[9px] file:font-semibold file:text-[#176b50]" /><span className="mt-1 block truncate text-[9px] text-[#929c95]">{ledgerFile?.name ?? "Fecha · Descripción · Valor firmado o Débito/Crédito"}</span></label>
-              <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Número de cuenta</span><input value={ledgerAccount} onChange={(e) => setLedgerAccount(e.target.value)} placeholder="Cuenta del extracto" className="h-10 w-full rounded-lg border border-[#e5eae6] px-3 text-[11px] outline-none focus:border-[#7ab49a]" /></label>
-              <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Saldo inicial contable</span><input value={ledgerOpening} onChange={(e) => setLedgerOpening(e.target.value)} placeholder="0,00" inputMode="decimal" className="h-10 w-full rounded-lg border border-[#e5eae6] px-3 text-[11px] outline-none focus:border-[#7ab49a]" /></label>
-              <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Saldo final contable</span><input value={ledgerClosing} onChange={(e) => setLedgerClosing(e.target.value)} placeholder="0,00" inputMode="decimal" className="h-10 w-full rounded-lg border border-[#e5eae6] px-3 text-[11px] outline-none focus:border-[#7ab49a]" /></label>
-              <button onClick={() => void importAndReconcile()} disabled={accountingBusy || !ledgerFile || result.persistence?.status !== "saved"} className="flex h-10 items-center justify-center gap-2 rounded-lg bg-[#176b50] px-3.5 text-[10px] font-bold text-white transition hover:bg-[#12583f] disabled:cursor-not-allowed disabled:opacity-45">{accountingBusy ? <LoaderCircle size={13} className="animate-spin" /> : <ArrowRight size={13} />}{accountingBusy ? "Conciliando…" : "Importar y conciliar"}</button>
-              {accountingError && <div className="md:col-span-2 xl:col-span-5 rounded-lg bg-[#fff3f1] px-3 py-2 text-[10px] font-medium text-[#b54137]">{accountingError}</div>}
-              {accountingNotice && <div className="md:col-span-2 xl:col-span-5 rounded-lg border border-[#dcebe2] bg-[#f3faf6] px-3 py-2 text-[10px] font-medium text-[#176b50]">{accountingNotice}</div>}
+            <div className="flex flex-wrap items-center gap-2 p-4">
+              <button onClick={() => void reconcileAll()} disabled={accountingBusy || result.persistence?.status !== "saved"} className="flex h-10 items-center gap-2 rounded-lg bg-[#176b50] px-4 text-[10px] font-bold text-white hover:bg-[#12583f] disabled:cursor-not-allowed disabled:opacity-45"><Check size={14}/>{accountingBusy ? "Procesando…" : workflow?.status === "reconciled" ? "Conciliado" : "Conciliar todo"}</button>
+              <button onClick={() => void generatePendingEntries()} disabled={accountingBusy || result.persistence?.status !== "saved"} className="flex h-10 items-center gap-2 rounded-lg border border-[#d9e7de] bg-[#f7fbf8] px-4 text-[10px] font-bold text-[#176b50] hover:bg-[#edf6f1] disabled:cursor-not-allowed disabled:opacity-45"><FileSpreadsheet size={14}/>{accountingBusy ? "Generando…" : "Generar asientos"}</button>
+              <Link href="/accounting" className="ml-auto text-[10px] font-semibold text-[#176b50] hover:underline">Configurar reglas PUC y terceros →</Link>
+              {accountingError && <div className="w-full rounded-lg bg-[#fff3f1] px-3 py-2 text-[10px] font-medium text-[#b54137]">{accountingError}</div>}
+              {accountingNotice && <div className="w-full rounded-lg border border-[#dcebe2] bg-[#f3faf6] px-3 py-2 text-[10px] font-medium text-[#176b50]">{accountingNotice}</div>}
             </div>
-            {reconciliation && <div className="border-t border-[#edf0ee] p-4">
-              <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-[10px]">
-                <span className={`rounded-full px-2.5 py-1 font-bold ${reconciliation.status === "reconciled" ? "bg-[#edf6f1] text-[#176b50]" : "bg-amber-50 text-amber-800"}`}>{reconciliation.status === "reconciled" ? "Conciliado" : reconciliation.status === "in_progress" ? "En revisión" : "Con diferencias"}</span>
-                <span><b className="text-[#25352c]">{reconciliation.matches}</b> coincidencias</span>
-                <span><b className="text-[#25352c]">{reconciliation.unmatched_bank_count}</b> pendientes del banco</span>
-                <span><b className="text-[#25352c]">{reconciliation.unmatched_ledger_count}</b> pendientes contables</span>
-                <span>Diferencia de saldos: <b className={reconciliation.difference != null && Math.abs(reconciliation.difference) < 0.02 ? "text-[#176b50]" : "text-[#a45a53]"}>{money(reconciliation.difference)}</b></span>
-              </div>
-              <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-[#e9edeb] bg-white p-3">
-                <button onClick={() => void reconcileAll()} disabled={accountingBusy} className="flex h-9 items-center gap-2 rounded-lg bg-[#176b50] px-3.5 text-[10px] font-bold text-white hover:bg-[#12583f] disabled:opacity-50"><ArrowRight size={13}/>{accountingBusy ? "Procesando…" : "Conciliar todo"}</button>
-                <button onClick={() => void generatePendingEntries()} disabled={accountingBusy || reconciliation.adjustment_proposals.every((item) => item.status === "posted" || item.status === "rejected")} className="flex h-9 items-center gap-2 rounded-lg border border-[#d9e7de] bg-[#f7fbf8] px-3.5 text-[10px] font-bold text-[#176b50] hover:bg-[#edf6f1] disabled:cursor-not-allowed disabled:opacity-45"><FileSpreadsheet size={13}/>{accountingBusy ? "Generando…" : "Generar asientos"}</button>
-                <span className="text-[9px] text-[#849088]">Los asientos se proponen para diferencias del banco; cada uno respeta tus reglas PUC.</span>
-              </div>
-              <div className="mb-3 grid gap-2 rounded-xl border border-[#e9edeb] bg-[#fafcfa] p-3 text-[10px] sm:grid-cols-2">
-                <div><div className="font-bold text-[#34443b]">Banco</div><div className="mt-1 text-[#68756d]">{money(reconciliation.bank_opening_balance)} + {money(reconciliation.bank_movement_total)} = {money(reconciliation.bank_calculated_closing_balance)} · extracto: {money(reconciliation.bank_closing_balance)}</div><div className={reconciliation.balance_checks.bank_rollforward_matches ? "mt-1 text-[#176b50]" : "mt-1 text-[#a45a53]"}>Diferencia de fórmula: {money(reconciliation.bank_rollforward_difference)}</div></div>
-                <div><div className="font-bold text-[#34443b]">Contabilidad</div><div className="mt-1 text-[#68756d]">{money(reconciliation.book_opening_balance)} + {money(reconciliation.book_movement_total)} = {money(reconciliation.book_calculated_closing_balance)} · declarado: {money(reconciliation.book_closing_balance)}</div><div className={reconciliation.balance_checks.book_rollforward_matches && reconciliation.balance_checks.opening_balances_match ? "mt-1 text-[#176b50]" : "mt-1 text-[#a45a53]"}>Diferencia de fórmula: {money(reconciliation.book_rollforward_difference)} · saldo inicial vs banco: {money(reconciliation.opening_balance_difference)}</div></div>
-              </div>
-              {reconciliation.matched_pairs.length > 0 && <details className="mb-3 rounded-xl border border-[#dcebe2] bg-[#f7fbf8] p-3"><summary className="cursor-pointer text-[10px] font-bold text-[#176b50]">Movimientos conciliados · {reconciliation.matched_pairs.length} cruces banco ↔ contabilidad</summary><div className="mt-2 max-h-80 overflow-auto rounded-lg border border-[#e9edeb] bg-white"><table className="w-full min-w-[720px] text-left text-[9px]"><thead className="sticky top-0 bg-[#f8faf8] text-[#87938b]"><tr><th className="px-2 py-2">Fecha banco</th><th className="px-2 py-2">Movimiento del banco</th><th className="px-2 py-2 text-right">Valor banco</th><th className="px-2 py-2">Fecha contable</th><th className="px-2 py-2">Registro contable</th><th className="px-2 py-2">Cruce</th></tr></thead><tbody className="divide-y divide-[#f0f2f1]">{reconciliation.matched_pairs.map((pair) => <tr key={pair.bank_movement_id}><td className="whitespace-nowrap px-2 py-2">{pair.bank_date ?? "—"}</td><td className="max-w-56 truncate px-2 py-2" title={pair.bank_description}>{pair.bank_description}</td><td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{money(pair.credit_amount - pair.debit_amount)}</td><td className="whitespace-nowrap px-2 py-2">{pair.book_date}</td><td className="max-w-56 truncate px-2 py-2" title={pair.book_description}>{pair.book_description}</td><td className="px-2 py-2">{pair.match_method === "automatic" ? "Automático" : "Manual"}</td></tr>)}</tbody></table></div></details>}
-              {reconciliation.unmatched_bank.length > 0 && <div className="mb-3 rounded-xl border border-[#e9edeb] p-3"><h3 className="mb-2 text-[10px] font-bold text-[#34443b]">Pendientes del banco · cruce manual</h3><div className="space-y-2">{reconciliation.unmatched_bank.map((movement) => {
-                const signed = movement.credit_amount - movement.debit_amount;
-                const candidates = getManualCandidates(movement, reconciliation.unmatched_ledger);
-                return <div key={movement.id} className="grid gap-2 rounded-lg bg-[#fafcfa] p-2 sm:grid-cols-[minmax(0,1fr)_minmax(180px,1.2fr)_auto] sm:items-center"><div className="min-w-0"><div className="truncate text-[10px] font-semibold text-[#46554c]">{movement.raw_date} · {movement.description}</div><div className="mt-0.5 text-[9px] tabular-nums text-[#a45a53]">Banco: {money(signed)}</div></div><select value={manualSelections[movement.id] ?? ""} onChange={(e) => setManualSelections((current) => ({ ...current, [movement.id]: e.target.value }))} disabled={!candidates.length || accountingBusy} className="h-9 min-w-0 rounded-md border border-[#e3e9e4] bg-white px-2 text-[9px] text-[#46554c]"><option value="">{candidates.length ? "Elegir registro contable del mismo valor…" : "Sin candidato contable por valor"}</option>{candidates.map((entry) => <option key={entry.id} value={entry.id}>{entry.entry_date} · {entry.description} · {money(entry.signed_amount)}</option>)}</select><button onClick={() => void matchManually(movement.id)} disabled={accountingBusy || !manualSelections[movement.id]} className="h-9 rounded-md border border-[#d9e7de] px-3 text-[9px] font-semibold text-[#176b50] hover:bg-[#edf6f1] disabled:opacity-40">Conciliar</button></div>;
-              })}</div></div>}
-              {(reconciliation.adjustment_proposals.length > 0 || reconciliation.unmatched_ledger.length > 0) && <div className="grid gap-3 lg:grid-cols-2">
-                {reconciliation.adjustment_proposals.length > 0 && <div className="rounded-xl border border-[#e9edeb] p-3"><h3 className="mb-2 text-[10px] font-bold text-[#34443b]">Movimientos bancarios · estado contable</h3><div className="max-h-80 space-y-1.5 overflow-auto">{reconciliation.adjustment_proposals.map((item) => <div key={item.id} className="flex items-center justify-between gap-3 border-b border-[#f0f2f1] py-1.5 text-[10px] last:border-0"><span className="min-w-0 truncate text-[#68756d]">{item.description}<span className="ml-1 text-[9px] text-[#929c95]">{item.accounting_document_number ?? postingStatusLabel(item.posting_status ?? item.status)}</span></span><b className="shrink-0 font-semibold tabular-nums text-[#a45a53]">{money(item.amount)}</b></div>)}</div><Link href="/accounting" className="mt-2 inline-block text-[9px] font-semibold text-[#176b50] hover:underline">Reglas y cuentas PUC →</Link></div>}
-                {reconciliation.unmatched_ledger.length > 0 && <div className="rounded-xl border border-[#e9edeb] p-3"><h3 className="mb-2 text-[10px] font-bold text-[#34443b]">Movimientos contables pendientes · {reconciliation.unmatched_ledger.length}</h3><div className="max-h-80 space-y-1.5 overflow-auto">{reconciliation.unmatched_ledger.map((item) => <div key={item.id} className="flex justify-between gap-3 text-[10px]"><span className="truncate text-[#68756d]">{item.entry_date} · {item.description}</span><span className="shrink-0 font-semibold tabular-nums">{money(item.signed_amount)}</span></div>)}</div></div>}
-              </div>}
-            </div>}
           </section>
 
           <section className="mb-4 overflow-hidden rounded-2xl border border-[#e5eae6] bg-white shadow-[0_1px_2px_rgba(20,40,30,.025)]">

@@ -251,6 +251,29 @@ def post_pending_adjustments(owner_id, statement_id):
     """
     with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
+            """SELECT r.id AS reconciliation_id,s.verification,s.account_number
+               FROM fynconta.bank_statements s
+               JOIN fynconta.reconciliations r ON r.statement_id=s.id
+               WHERE s.owner_id=%s AND s.id=%s FOR UPDATE OF r""",
+            (owner_id, statement_id),
+        )
+        statement = cur.fetchone()
+        if not statement:
+            raise ValueError("Extracto no encontrado")
+        cur.execute(
+            """SELECT id,description,debit_amount,credit_amount FROM fynconta.bank_movements
+               WHERE statement_id=%s ORDER BY line_number""",
+            (statement_id,),
+        )
+        movements = cur.fetchall()
+        for movement in movements:
+            amount = abs(Decimal(movement["credit_amount"]) - Decimal(movement["debit_amount"])).quantize(Decimal("0.01"))
+            cur.execute(
+                """INSERT INTO fynconta.adjustment_proposals(reconciliation_id,bank_movement_id,description,amount)
+                   VALUES (%s,%s,%s,%s) ON CONFLICT (reconciliation_id,bank_movement_id) DO NOTHING""",
+                (statement["reconciliation_id"],movement["id"],movement["description"],amount),
+            )
+        cur.execute(
             """SELECT ap.id FROM fynconta.adjustment_proposals ap
                JOIN fynconta.reconciliations r ON r.id=ap.reconciliation_id
                JOIN fynconta.bank_statements s ON s.id=r.statement_id
@@ -266,8 +289,50 @@ def post_pending_adjustments(owner_id, statement_id):
         return {
             "generated": sum(item["status"] == "posted" and not item.get("already_posted") for item in results),
             "pending": sum(item["status"] != "posted" for item in results),
-            "processed": len(results),
+            "processed": len(movements),
             "details": results,
+        }
+
+
+def reconcile_all_movements(owner_id, statement_id):
+    """Mark every movement from an owned statement as reconciled (Cifra-style)."""
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """SELECT r.id,s.opening_balance,s.closing_balance FROM fynconta.reconciliations r
+               JOIN fynconta.bank_statements s ON s.id=r.statement_id
+               WHERE s.owner_id=%s AND s.id=%s FOR UPDATE OF r""",
+            (owner_id, statement_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        cur.execute(
+            """SELECT COUNT(*) AS count,COALESCE(SUM(credit_amount-debit_amount),0) AS net
+               FROM fynconta.bank_movements WHERE statement_id=%s""",
+            (statement_id,),
+        )
+        movement_totals = cur.fetchone()
+        movement_count = movement_totals["count"]
+        calculated_closing = None
+        difference = None
+        if row["opening_balance"] is not None and row["closing_balance"] is not None:
+            calculated_closing = (Decimal(row["opening_balance"]) + Decimal(movement_totals["net"])).quantize(Decimal("0.01"))
+            difference = (calculated_closing - Decimal(row["closing_balance"])).quantize(Decimal("0.01"))
+        reconciled = difference is not None and abs(difference) <= Decimal("0.01")
+        cur.execute(
+            """UPDATE fynconta.reconciliations SET status=%s,bank_closing_balance=%s,
+               completed_at=%s WHERE id=%s""",
+            ("reconciled" if reconciled else "in_progress",row["closing_balance"],datetime.now().astimezone() if reconciled else None,row["id"]),
+        )
+        return {
+            "status":"reconciled" if reconciled else "in_progress",
+            "statement_id":statement_id,
+            "movements_reconciled":movement_count,
+            "opening_balance":float(row["opening_balance"]),
+            "movement_net":float(movement_totals["net"]),
+            "calculated_closing_balance":float(calculated_closing) if calculated_closing is not None else None,
+            "closing_balance":float(row["closing_balance"]) if row["closing_balance"] is not None else None,
+            "difference":float(difference) if difference is not None else None,
         }
 
 
