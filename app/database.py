@@ -7,6 +7,7 @@ import os
 import re
 import unicodedata
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -128,19 +129,36 @@ def save_ledger_import(*, filename, file_bytes, account_number, opening_balance,
     dates = [row["entry_date"] for row in rows]
     start, end = (min(dates), max(dates)) if dates else (None, None)
     file_hash = hashlib.sha256(file_bytes).hexdigest()
+    movement_total = sum((Decimal(row["signed_amount"]) for row in rows), Decimal("0.00")).quantize(Decimal("0.01"))
+    calculated_close = (Decimal(str(opening_balance)) + movement_total).quantize(Decimal("0.01")) if opening_balance is not None else None
+    rollforward_difference = (calculated_close - Decimal(str(closing_balance))).quantize(Decimal("0.01")) if calculated_close is not None and closing_balance is not None else None
+    rollforward_valid = rollforward_difference is not None and abs(rollforward_difference) <= Decimal("0.01")
+    import_status = "imported" if rollforward_valid else "review_required"
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
             """INSERT INTO fynconta.ledger_imports
-               (source_filename,source_sha256,account_number,period_start,period_end,opening_balance,closing_balance,row_count)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+               (source_filename,source_sha256,account_number,period_start,period_end,opening_balance,closing_balance,row_count,import_status)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                ON CONFLICT (account_number,source_sha256) DO NOTHING RETURNING id""",
-            (filename, file_hash, account_number, start, end, opening_balance, closing_balance, len(rows)),
+            (filename, file_hash, account_number, start, end, opening_balance, closing_balance, len(rows), import_status),
         )
         inserted = cur.fetchone()
         if not inserted:
-            cur.execute("SELECT id,row_count FROM fynconta.ledger_imports WHERE account_number=%s AND source_sha256=%s", (account_number,file_hash))
+            cur.execute(
+                """UPDATE fynconta.ledger_imports SET source_filename=%s,period_start=%s,period_end=%s,
+                          opening_balance=%s,closing_balance=%s,row_count=%s,import_status=%s
+                   WHERE account_number=%s AND source_sha256=%s RETURNING id,row_count""",
+                (filename, start, end, opening_balance, closing_balance, len(rows), import_status, account_number, file_hash),
+            )
             import_id, existing_count = cur.fetchone()
-            return {"import_id": import_id, "row_count": existing_count, "period_start": start, "period_end": end, "already_imported": True}
+            return {
+                "import_id": import_id, "row_count": existing_count, "period_start": start, "period_end": end,
+                "already_imported": True, "movement_total": float(movement_total),
+                "calculated_closing_balance": float(calculated_close) if calculated_close is not None else None,
+                "declared_closing_balance": float(closing_balance) if closing_balance is not None else None,
+                "rollforward_difference": float(rollforward_difference) if rollforward_difference is not None else None,
+                "rollforward_valid": rollforward_valid,
+            }
         import_id = inserted[0]
         cur.executemany(
             """INSERT INTO fynconta.ledger_entries
@@ -148,7 +166,14 @@ def save_ledger_import(*, filename, file_bytes, account_number, opening_balance,
                VALUES (%s,%s,%s,%s,%s,%s)""",
             [(import_id, r["entry_date"], r["description"], r.get("reference"), r["signed_amount"], Json(r["raw_data"])) for r in rows],
         )
-    return {"import_id": import_id, "row_count": len(rows), "period_start": start, "period_end": end, "already_imported": False}
+    return {
+        "import_id": import_id, "row_count": len(rows), "period_start": start, "period_end": end,
+        "already_imported": False, "movement_total": float(movement_total),
+        "calculated_closing_balance": float(calculated_close) if calculated_close is not None else None,
+        "declared_closing_balance": float(closing_balance) if closing_balance is not None else None,
+        "rollforward_difference": float(rollforward_difference) if rollforward_difference is not None else None,
+        "rollforward_valid": rollforward_valid,
+    }
 
 
 def _norm(value):
@@ -173,23 +198,37 @@ def reconcile_statement(statement_id: int, date_tolerance_days: int = 3):
         if not account:
             raise ValueError("El extracto no tiene número de cuenta; revisa el encabezado antes de conciliar")
         recon_id = statement["reconciliation_id"]
+        import_filter = ""
+        import_params = [account]
+        if statement["period_start"] and statement["period_end"]:
+            import_filter = "AND period_start <= %s AND period_end >= %s"
+            import_params.extend((statement["period_end"], statement["period_start"]))
+        cur.execute(
+            f"""SELECT id,opening_balance,closing_balance,period_start,period_end
+                FROM fynconta.ledger_imports
+                WHERE account_number=%s {import_filter}
+                ORDER BY created_at DESC,id DESC LIMIT 1""",
+            import_params,
+        )
+        ledger_import = cur.fetchone()
+        if not ledger_import:
+            raise ValueError("No hay una importación contable de esta cuenta que cubra el período del extracto")
+        import_id = ledger_import["id"]
         date_filter = ""
-        query_params = [account]
+        ledger_params = [import_id]
         if statement["period_start"] and statement["period_end"]:
             date_filter = "AND le.entry_date BETWEEN %s - %s AND %s + %s"
-            query_params.extend((statement["period_start"], date_tolerance_days, statement["period_end"], date_tolerance_days))
-        query_params.append(statement["reconciliation_id"])
+            ledger_params.extend((statement["period_start"], date_tolerance_days, statement["period_end"], date_tolerance_days))
         cur.execute(
-            f"""SELECT le.id,le.entry_date,le.description,le.reference,le.signed_amount,
-                       li.id AS import_id
-                FROM fynconta.ledger_entries le JOIN fynconta.ledger_imports li ON li.id=le.import_id
-                WHERE li.account_number=%s {date_filter}
+            f"""SELECT le.id,le.entry_date,le.description,le.reference,le.signed_amount,le.import_id
+                FROM fynconta.ledger_entries le
+                WHERE le.import_id=%s {date_filter}
                   AND NOT EXISTS (
                       SELECT 1 FROM fynconta.reconciliation_matches used
                       WHERE used.ledger_entry_id=le.id AND used.reconciliation_id<>%s
                   )
                 ORDER BY le.entry_date,le.id""",
-            query_params,
+            ledger_params + [statement["reconciliation_id"]],
         )
         ledger = [dict(r) for r in cur.fetchall()]
         if not ledger:
@@ -210,13 +249,13 @@ def reconcile_statement(statement_id: int, date_tolerance_days: int = 3):
         for movement in movements:
             if movement["id"] in manual:
                 continue
-            signed_bank = round(float(movement["credit_amount"] - movement["debit_amount"]), 2)
+            signed_bank = (movement["credit_amount"] - movement["debit_amount"]).quantize(Decimal("0.01"))
             bank_date = movement["movement_date"]
             bank_ref = _norm(movement["document_reference"])
             bank_desc = _norm(movement["description"])
             candidates = []
             for entry in ledger:
-                if entry["id"] in used_ledger or abs(signed_bank - float(entry["signed_amount"])) > 0.02:
+                if entry["id"] in used_ledger or signed_bank != Decimal(entry["signed_amount"]).quantize(Decimal("0.01")):
                     continue
                 day_gap = abs((bank_date - entry["entry_date"]).days) if bank_date else 999
                 if day_gap > date_tolerance_days:
@@ -226,6 +265,8 @@ def reconcile_statement(statement_id: int, date_tolerance_days: int = 3):
                     continue
                 ref_match = bool(bank_ref and ledger_ref and bank_ref == ledger_ref)
                 desc_ratio = SequenceMatcher(None, bank_desc, _norm(entry["description"])).ratio()
+                if not ref_match and desc_ratio < 0.85:
+                    continue
                 candidates.append(((int(ref_match), -day_gap, desc_ratio), entry))
             candidates.sort(key=lambda item: item[0], reverse=True)
             if not candidates:
@@ -260,28 +301,52 @@ def reconcile_statement(statement_id: int, date_tolerance_days: int = 3):
                 (recon_id, movement["id"], movement["description"], amount),
             )
 
-        balance_filter = ""
-        balance_params = [account]
+        book_close = ledger_import["closing_balance"]
+        book_open = ledger_import["opening_balance"]
+        ledger_period_filter = ""
+        ledger_total_params = [import_id]
         if statement["period_start"] and statement["period_end"]:
-            balance_filter = "AND period_start <= %s AND period_end >= %s"
-            balance_params.extend((statement["period_end"], statement["period_start"]))
+            ledger_period_filter = "AND entry_date BETWEEN %s AND %s"
+            ledger_total_params.extend((statement["period_start"], statement["period_end"]))
         cur.execute(
-            f"""SELECT closing_balance,opening_balance FROM fynconta.ledger_imports
-                WHERE account_number=%s AND closing_balance IS NOT NULL {balance_filter}
-                ORDER BY created_at DESC,id DESC LIMIT 1""",
-            balance_params,
+            f"""SELECT COALESCE(SUM(signed_amount),0)
+                FROM fynconta.ledger_entries WHERE import_id=%s {ledger_period_filter}""",
+            ledger_total_params,
         )
-        book = cur.fetchone()
-        book_close = book["closing_balance"] if book else None
-        book_open = book["opening_balance"] if book else None
+        book_net = Decimal(cur.fetchone()[0]).quantize(Decimal("0.01"))
+
+        bank_open = statement["opening_balance"]
         bank_close = statement["closing_balance"]
-        difference = round(float(bank_close - book_close), 2) if bank_close is not None and book_close is not None else None
-        status = "reconciled" if not unmatched_bank and not unmatched_ledger and difference is not None and abs(difference) <= 0.02 else ("in_progress" if match_rows else "differences")
-        completed = datetime.now().astimezone() if status == "reconciled" else None
+        bank_net = sum(
+            (Decimal(row["credit_amount"]) - Decimal(row["debit_amount"]) for row in movements),
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"))
+        bank_calculated_close = (Decimal(bank_open) + bank_net).quantize(Decimal("0.01")) if bank_open is not None else None
+        bank_rollforward_difference = (bank_calculated_close - Decimal(bank_close)).quantize(Decimal("0.01")) if bank_calculated_close is not None and bank_close is not None else None
+        book_calculated_close = (Decimal(book_open) + book_net).quantize(Decimal("0.01")) if book_open is not None else None
+        book_rollforward_difference = (book_calculated_close - Decimal(book_close)).quantize(Decimal("0.01")) if book_calculated_close is not None and book_close is not None else None
+        opening_difference = (Decimal(book_open) - Decimal(bank_open)).quantize(Decimal("0.01")) if book_open is not None and bank_open is not None else None
+        difference = (Decimal(bank_close) - Decimal(book_close)).quantize(Decimal("0.01")) if bank_close is not None and book_close is not None else None
+
+        def agrees(value):
+            return None if value is None else abs(value) <= Decimal("0.01")
+
+        balance_checks = {
+            "bank_rollforward_matches": agrees(bank_rollforward_difference),
+            "opening_balances_match": agrees(opening_difference),
+            "book_rollforward_matches": agrees(book_rollforward_difference),
+            "closing_balances_match": agrees(difference),
+            "all_bank_movements_matched": not unmatched_bank,
+            "all_ledger_movements_matched": not unmatched_ledger,
+        }
+        fully_reconciled = all(value is True for value in balance_checks.values())
+        has_differences = any(value is False for value in balance_checks.values())
+        status = "reconciled" if fully_reconciled else ("differences" if has_differences else ("in_progress" if match_rows else "differences"))
+        completed = datetime.now().astimezone() if fully_reconciled else None
         cur.execute(
             """UPDATE fynconta.reconciliations SET status=%s,book_opening_balance=%s,
                book_closing_balance=%s,bank_closing_balance=%s,difference=%s,completed_at=%s WHERE id=%s""",
-            (status, book_open, book_close, bank_close, difference, completed, recon_id),
+            (status, book_open, book_close, bank_close, float(difference) if difference is not None else None, completed, recon_id),
         )
         cur.execute("SELECT id,description,amount,status FROM fynconta.adjustment_proposals WHERE reconciliation_id=%s ORDER BY id", (recon_id,))
         proposals = [dict(r) for r in cur.fetchall()]
@@ -297,9 +362,19 @@ def reconcile_statement(statement_id: int, date_tolerance_days: int = 3):
             "automatic_matches_this_run": len(automatic),
             "unmatched_bank_count": len(unmatched_bank),
             "unmatched_ledger_count": len(unmatched_ledger),
+            "bank_opening_balance": _float(bank_open),
+            "bank_movement_total": float(bank_net),
+            "bank_calculated_closing_balance": float(bank_calculated_close) if bank_calculated_close is not None else None,
+            "bank_rollforward_difference": float(bank_rollforward_difference) if bank_rollforward_difference is not None else None,
+            "book_opening_balance": _float(book_open),
+            "book_movement_total": float(book_net),
+            "book_calculated_closing_balance": float(book_calculated_close) if book_calculated_close is not None else None,
+            "book_rollforward_difference": float(book_rollforward_difference) if book_rollforward_difference is not None else None,
             "bank_closing_balance": _float(bank_close),
             "book_closing_balance": _float(book_close),
-            "difference": difference,
+            "opening_balance_difference": float(opening_difference) if opening_difference is not None else None,
+            "difference": float(difference) if difference is not None else None,
+            "balance_checks": balance_checks,
             "unmatched_bank": compact(unmatched_bank),
             "unmatched_ledger": compact(unmatched_ledger),
             "adjustment_proposals": [{**p, "amount": _float(p["amount"])} for p in proposals],
@@ -309,7 +384,8 @@ def reconcile_statement(statement_id: int, date_tolerance_days: int = 3):
 def add_manual_match(reconciliation_id: int, bank_movement_id: int, ledger_entry_id: int):
     with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
-            """SELECT r.statement_id,s.account_number,bm.credit_amount,bm.debit_amount
+            """SELECT r.statement_id,s.account_number,bm.credit_amount,bm.debit_amount,
+                      bm.movement_date,bm.document_reference,bm.description
                FROM fynconta.reconciliations r
                JOIN fynconta.bank_statements s ON s.id=r.statement_id
                JOIN fynconta.bank_movements bm ON bm.statement_id=s.id
@@ -320,7 +396,7 @@ def add_manual_match(reconciliation_id: int, bank_movement_id: int, ledger_entry
         if not bank_row:
             raise ValueError("El movimiento bancario no pertenece a esta conciliación")
         cur.execute(
-            """SELECT le.signed_amount,li.account_number FROM fynconta.ledger_entries le
+            """SELECT le.signed_amount,le.entry_date,le.reference,le.description,li.account_number FROM fynconta.ledger_entries le
                JOIN fynconta.ledger_imports li ON li.id=le.import_id WHERE le.id=%s""",
             (ledger_entry_id,),
         )
@@ -329,9 +405,16 @@ def add_manual_match(reconciliation_id: int, bank_movement_id: int, ledger_entry
             raise ValueError("No se encontró el movimiento contable seleccionado")
         if bank_row["account_number"] != ledger_row["account_number"]:
             raise ValueError("Los movimientos no pertenecen al mismo número de cuenta")
-        signed_bank = round(float(bank_row["credit_amount"] - bank_row["debit_amount"]), 2)
-        if abs(signed_bank - float(ledger_row["signed_amount"])) > 0.02:
-            raise ValueError("Los valores no coinciden. Para conciliar deben tener el mismo valor neto")
+        signed_bank = (bank_row["credit_amount"] - bank_row["debit_amount"]).quantize(Decimal("0.01"))
+        signed_book = Decimal(ledger_row["signed_amount"]).quantize(Decimal("0.01"))
+        if signed_bank != signed_book:
+            raise ValueError("Los valores no coinciden. Para conciliar deben tener el mismo valor neto exacto")
+        if bank_row["movement_date"] and abs((bank_row["movement_date"] - ledger_row["entry_date"]).days) > 3:
+            raise ValueError("Las fechas superan la tolerancia de 3 días")
+        bank_ref = _norm(bank_row["document_reference"])
+        ledger_ref = _norm(ledger_row["reference"])
+        if bank_ref and ledger_ref and bank_ref != ledger_ref:
+            raise ValueError("Las referencias son diferentes; revisa el documento antes de conciliar")
         cur.execute(
             """INSERT INTO fynconta.reconciliation_matches
                (reconciliation_id,bank_movement_id,ledger_entry_id,match_method,confidence)

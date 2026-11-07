@@ -23,7 +23,10 @@ type ExtractResult = {
 type ReconciliationResult = {
   reconciliation_id: number; statement_id: number; status: string; matches: number; automatic_matches_this_run: number;
   unmatched_bank_count: number; unmatched_ledger_count: number; bank_closing_balance: number | null;
-  book_closing_balance: number | null; difference: number | null;
+  bank_opening_balance: number | null; bank_movement_total: number; bank_calculated_closing_balance: number | null; bank_rollforward_difference: number | null;
+  book_opening_balance: number | null; book_movement_total: number; book_calculated_closing_balance: number | null; book_rollforward_difference: number | null;
+  book_closing_balance: number | null; opening_balance_difference: number | null; difference: number | null;
+  balance_checks: Record<string, boolean | null>;
   unmatched_bank: { id: number; raw_date: string; description: string; debit_amount: number; credit_amount: number }[];
   unmatched_ledger: { id: number; entry_date: string; description: string; reference?: string; signed_amount: number }[];
   adjustment_proposals: { id: number; description: string; amount: number; status: string }[];
@@ -147,6 +150,7 @@ export default function Home() {
     if (!result?.persistence?.statement_id) { setAccountingError("El extracto no está guardado en PostgreSQL. Revisa la conexión y procésalo de nuevo."); return; }
     if (!ledgerFile) { setAccountingError("Selecciona el CSV con los movimientos de contabilidad."); return; }
     if (!ledgerAccount.trim()) { setAccountingError("Indica el número de la cuenta que se va a conciliar."); return; }
+    if (!ledgerOpening.trim() || !ledgerClosing.trim()) { setAccountingError("Indica los saldos inicial y final contables para verificar la fórmula completa."); return; }
     setAccountingBusy(true); setAccountingError(""); setReconciliation(null);
     try {
       const form = new FormData();
@@ -306,11 +310,14 @@ export default function Home() {
               <div><h2 className="text-[12px] font-bold text-[#34443b]">Conciliación contable</h2><p className="mt-1 text-[10px] text-[#7c8881]">Cruza este extracto con los registros internos de la misma cuenta.</p></div>
               {result.persistence?.status === "saved" ? <span className="rounded-full bg-[#edf6f1] px-2.5 py-1 text-[9px] font-bold text-[#176b50]">Guardado en PostgreSQL · #{result.persistence.statement_id}</span> : <span className="rounded-full bg-amber-50 px-2.5 py-1 text-[9px] font-bold text-amber-800">Extracto no persistido</span>}
             </div>
+            {result.persistence?.status !== "saved" && <div className="mx-4 mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[10px] leading-5 text-amber-900">
+              <b>No se puede conciliar todavía.</b> {result.persistence?.reason ?? "El PDF no quedó guardado."} Abre <a className="font-bold underline" href="https://fynconta-dashboard.onrender.com">FynConta en Render</a> y procesa el extracto allí; esta pestaña local necesita que PostgreSQL remoto acepte la conexión.
+            </div>}
             <div className="grid gap-3 p-4 md:grid-cols-2 xl:grid-cols-[1.3fr_1fr_1fr_1fr_auto] xl:items-end">
               <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Archivo contable CSV</span><input type="file" accept=".csv,text/csv" onChange={(e) => setLedgerFile(e.target.files?.[0] ?? null)} className="block h-10 w-full rounded-lg border border-[#e5eae6] bg-white px-2 py-2 text-[10px] text-[#68756d] file:mr-2 file:rounded-md file:border-0 file:bg-[#edf6f1] file:px-2 file:py-1 file:text-[9px] file:font-semibold file:text-[#176b50]" /><span className="mt-1 block truncate text-[9px] text-[#929c95]">{ledgerFile?.name ?? "Fecha · Descripción · Valor firmado o Débito/Crédito"}</span></label>
               <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Número de cuenta</span><input value={ledgerAccount} onChange={(e) => setLedgerAccount(e.target.value)} placeholder="Cuenta del extracto" className="h-10 w-full rounded-lg border border-[#e5eae6] px-3 text-[11px] outline-none focus:border-[#7ab49a]" /></label>
-              <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Saldo inicial contable <span className="font-normal normal-case">(opcional)</span></span><input value={ledgerOpening} onChange={(e) => setLedgerOpening(e.target.value)} placeholder="0,00" inputMode="decimal" className="h-10 w-full rounded-lg border border-[#e5eae6] px-3 text-[11px] outline-none focus:border-[#7ab49a]" /></label>
-              <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Saldo final contable <span className="font-normal normal-case">(opcional)</span></span><input value={ledgerClosing} onChange={(e) => setLedgerClosing(e.target.value)} placeholder="0,00" inputMode="decimal" className="h-10 w-full rounded-lg border border-[#e5eae6] px-3 text-[11px] outline-none focus:border-[#7ab49a]" /></label>
+              <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Saldo inicial contable</span><input value={ledgerOpening} onChange={(e) => setLedgerOpening(e.target.value)} placeholder="0,00" inputMode="decimal" className="h-10 w-full rounded-lg border border-[#e5eae6] px-3 text-[11px] outline-none focus:border-[#7ab49a]" /></label>
+              <label className="block"><span className="mb-1.5 block text-[9px] font-bold uppercase tracking-wide text-[#859089]">Saldo final contable</span><input value={ledgerClosing} onChange={(e) => setLedgerClosing(e.target.value)} placeholder="0,00" inputMode="decimal" className="h-10 w-full rounded-lg border border-[#e5eae6] px-3 text-[11px] outline-none focus:border-[#7ab49a]" /></label>
               <button onClick={() => void importAndReconcile()} disabled={accountingBusy || !ledgerFile || result.persistence?.status !== "saved"} className="flex h-10 items-center justify-center gap-2 rounded-lg bg-[#176b50] px-3.5 text-[10px] font-bold text-white transition hover:bg-[#12583f] disabled:cursor-not-allowed disabled:opacity-45">{accountingBusy ? <LoaderCircle size={13} className="animate-spin" /> : <ArrowRight size={13} />}{accountingBusy ? "Conciliando…" : "Importar y conciliar"}</button>
               {accountingError && <div className="md:col-span-2 xl:col-span-5 rounded-lg bg-[#fff3f1] px-3 py-2 text-[10px] font-medium text-[#b54137]">{accountingError}</div>}
             </div>
@@ -321,6 +328,10 @@ export default function Home() {
                 <span><b className="text-[#25352c]">{reconciliation.unmatched_bank_count}</b> pendientes del banco</span>
                 <span><b className="text-[#25352c]">{reconciliation.unmatched_ledger_count}</b> pendientes contables</span>
                 <span>Diferencia de saldos: <b className={reconciliation.difference != null && Math.abs(reconciliation.difference) < 0.02 ? "text-[#176b50]" : "text-[#a45a53]"}>{money(reconciliation.difference)}</b></span>
+              </div>
+              <div className="mb-3 grid gap-2 rounded-xl border border-[#e9edeb] bg-[#fafcfa] p-3 text-[10px] sm:grid-cols-2">
+                <div><div className="font-bold text-[#34443b]">Banco</div><div className="mt-1 text-[#68756d]">{money(reconciliation.bank_opening_balance)} + {money(reconciliation.bank_movement_total)} = {money(reconciliation.bank_calculated_closing_balance)} · extracto: {money(reconciliation.bank_closing_balance)}</div><div className={reconciliation.balance_checks.bank_rollforward_matches ? "mt-1 text-[#176b50]" : "mt-1 text-[#a45a53]"}>Diferencia de fórmula: {money(reconciliation.bank_rollforward_difference)}</div></div>
+                <div><div className="font-bold text-[#34443b]">Contabilidad</div><div className="mt-1 text-[#68756d]">{money(reconciliation.book_opening_balance)} + {money(reconciliation.book_movement_total)} = {money(reconciliation.book_calculated_closing_balance)} · declarado: {money(reconciliation.book_closing_balance)}</div><div className={reconciliation.balance_checks.book_rollforward_matches && reconciliation.balance_checks.opening_balances_match ? "mt-1 text-[#176b50]" : "mt-1 text-[#a45a53]"}>Diferencia de fórmula: {money(reconciliation.book_rollforward_difference)} · saldo inicial vs banco: {money(reconciliation.opening_balance_difference)}</div></div>
               </div>
               {reconciliation.unmatched_bank.length > 0 && <div className="mb-3 rounded-xl border border-[#e9edeb] p-3"><h3 className="mb-2 text-[10px] font-bold text-[#34443b]">Cruce manual por valor</h3><div className="space-y-2">{reconciliation.unmatched_bank.slice(0, 12).map((movement) => {
                 const signed = movement.credit_amount - movement.debit_amount;
