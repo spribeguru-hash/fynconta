@@ -1,36 +1,31 @@
 # FynConta
 
-Dashboard local para consultar extractos bancarios en PDF de Bancolombia, Nequi y BBVA. El esquema PostgreSQL de conciliación se administra mediante migraciones SQL versionadas.
+Panel web para iniciar sesión y extraer datos de extractos PDF de Bancolombia, Nequi y BBVA. Conserva el historial de extracciones por usuario y permite consultar y exportar los movimientos en CSV o Excel.
 
-## Estructura
+## Componentes
 
-```text
-FynConta/
-├── app/                         # API FastAPI y parsers por banco
-├── database/schema.sql          # Migración SQL inicial del esquema fynconta
-├── database/0002_reconciliation_data.sql # Campos adicionales para conciliación
-├── database/0003_user_accounts.sql # Cuentas y separación de datos por usuario
-├── database/0004_accounting_engine.sql # Catálogo PUC, reglas CE/CI y comprobantes
-├── database/0005_chart_account_details.sql # Metadatos PUC y marcas tributarias
-├── frontend/                    # Next.js 16, React 19 y Tailwind CSS 4
-│   └── src/app/                  # Dashboard y ruta proxy /api/upload
-├── Plus_Jakarta_Sans/            # Archivos de la tipografía suministrada
-├── static/                       # Interfaz anterior servida por FastAPI
-└── render.yaml                 # Servicios web de API y dashboard
-```
+- `frontend/`: panel web Next.js, registro, inicio de sesión e historial de extractos.
+- `app/`: API FastAPI, autenticación, extracción PDF y acceso a PostgreSQL.
+- `app/parsers.py`: lectores de extractos por banco.
+- `database/`: migraciones PostgreSQL versionadas.
+- `render.yaml`: despliegue del panel y la API en Render.
+
+Después de extraer un PDF, la aplicación propone cuentas PUC y terceros para los movimientos. Puedes ajustar la cuenta, el tercero y el estado de cada movimiento, volver a clasificar el extracto o marcar todos sus movimientos como conciliados. “Conciliar todo” marca el estado de revisión; no cruza el extracto con un libro contable externo. La exportación genera comprobantes de doble partida en XLSX para Aliaddo, Siigo, World Office, Helisa o una plantilla universal, además de la descarga directa de los movimientos.
 
 ## Iniciar en Windows
 
+Configura en el `.env` de la raíz `DATABASE_URL`, `DATABASE_SSLMODE=require`, `FYNCONTA_BACKEND_TOKEN` y `FYNCONTA_SESSION_SECRET`. El token y el secreto de sesión deben coincidir con los usados por el panel. Si no defines `FYNCONTA_SESSION_SECRET`, se utiliza el token interno para firmar sesiones.
+
 Abre dos terminales PowerShell en `C:\Users\Gool\Desktop\FynConta`.
 
-**Terminal 1 — API de extracción:**
+**Terminal 1 — API:**
 
 ```powershell
 cd C:\Users\Gool\Desktop\FynConta
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-**Terminal 2 — frontend Next.js:**
+**Terminal 2 — panel:**
 
 ```powershell
 cd C:\Users\Gool\Desktop\FynConta\frontend
@@ -38,22 +33,13 @@ npm install
 npm run dev
 ```
 
-Visita <http://127.0.0.1:3000>. FastAPI mantiene su documentación en <http://127.0.0.1:8000/docs>. El proxy de Next usa `http://127.0.0.1:8000` por defecto; se puede cambiar con `FYNCONTA_API_URL`.
+Visita <http://127.0.0.1:3000>. La API expone su documentación en <http://127.0.0.1:8000/docs>. El proxy usa `http://127.0.0.1:8000` de forma predeterminada; se puede cambiar con `FYNCONTA_API_URL`.
 
-La primera visita muestra el inicio de sesión. Cada persona puede crear su cuenta con correo y contraseña (mínimo 10 caracteres); no se solicita código ni enlace de verificación. Las sesiones duran 7 días y se guardan en una cookie `HttpOnly`. No existe recuperación de contraseña por correo todavía.
+La primera visita muestra el inicio de sesión. Cada persona puede crear una cuenta con correo y contraseña de al menos 10 caracteres. Las sesiones duran 7 días y se guardan en una cookie `HttpOnly`. No hay verificación ni recuperación de contraseña por correo.
 
-## Despliegue en Render
+## Base de datos
 
-`render.yaml` define dos servicios web en Ohio: FastAPI (`fynconta-api`) y Next.js (`fynconta-dashboard`). El dashboard usa registro e inicio de sesión; la API valida un token interno. Configura estos secretos:
-
-- API: `DATABASE_URL` (con SSL requerido) y `FYNCONTA_BACKEND_TOKEN`.
-- Dashboard: el mismo `FYNCONTA_BACKEND_TOKEN`. Para firmar sesiones con una clave independiente, configura también el mismo `FYNCONTA_SESSION_SECRET` en ambos servicios; si se omite, se usa el token interno.
-
-La API aplica las migraciones pendientes al arrancar. No se incluyen `.env` ni extractos PDF en el repositorio; `.gitignore` los excluye.
-
-## PostgreSQL
-
-Configura `DATABASE_URL` y `DATABASE_SSLMODE=require` en el `.env` de la raíz. Con el VPN apagado y conexión externa habilitada en Render, ejecuta desde la carpeta raíz del proyecto:
+Configura `DATABASE_URL` y `DATABASE_SSLMODE=require` en el `.env` de la raíz. Desde esa carpeta puedes consultar y aplicar migraciones:
 
 ```powershell
 npm run db:migrate:status
@@ -61,30 +47,16 @@ npm run db:migrate
 npm run db:migrate:status
 ```
 
-El comando `upgrade` aplica las migraciones pendientes de forma transaccional y las registra en `fynconta.schema_migrations`. Es seguro repetirlo. Las tablas se crean dentro del esquema aislado `fynconta`; no elimina ni modifica tablas de otros esquemas. La migración de usuarios conserva los extractos anteriores sin asignarlos a una persona automáticamente; para seguridad, quedan fuera de las cuentas nuevas hasta una asignación administrativa.
+Las tablas de usuarios y extractos guardados están dentro del esquema PostgreSQL `fynconta`. El PDF original no se conserva: se guarda el resultado extraído y una huella para detectar el mismo archivo. Los extractos antiguos sin propietario siguen fuera de las cuentas nuevas hasta que se asignen administrativamente.
 
-## Reglas y cuentas PUC
+## Extracción
 
-En `/accounting`, cada usuario puede importar su catálogo PUC desde XLSX y editar nombre, categoría, naturaleza, tesorería, marca tributaria, retención y estado; el código queda fijo para conservar referencias contables. Esta es una configuración que usan las acciones `Conciliar todo` y `Generar asientos` dentro del flujo de conciliación, no un paso separado del trabajo diario. La importación Aliaddo reconoce `Cuenta`, `Nombre`, `Naturaleza`, `Tesoreria`, `Es para impuesto?` y `Para certificado retencion?`. También se configuran terceros y el vínculo cuenta bancaria ↔ cuenta PUC. Las reglas se definen por glosa y sentido: débitos generan CE y créditos generan CI. Sólo reglas con cuenta, tercero, fecha y flujo válidos generan un asiento balanceado; los casos incompletos quedan pendientes de revisión. Los comprobantes conservan vínculo único con el movimiento bancario para evitar duplicados. Los documentos quedan registrados en FynConta; la integración con software contable externo/DIAN requiere sus APIs y credenciales autorizadas.
+- Admite archivos PDF de hasta 25 MB de Bancolombia, Nequi y BBVA.
+- Muestra titular, cuenta, período, resumen y movimientos detectados.
+- Revisa encabezado, cobertura de páginas, conteos, totales y secuencia de saldos cuando el extracto aporta esos datos.
+- Sugiere cuentas PUC y terceros, y permite corregirlos y revisar el estado de cada movimiento.
+- Permite buscar y paginar movimientos, marcar todo el extracto como conciliado, y exportar los asientos en XLSX para Aliaddo, Siigo, World Office, Helisa o formato universal. Los movimientos sin cuenta PUC o importe se muestran como excluidos antes de exportar.
+- Puedes descargar también los datos extraídos en CSV o XLSX sin plantilla contable.
+- Los PDF escaneados requieren OCR, que todavía no está integrado. Verifica los resultados contra el documento original, especialmente cuando el banco cambie el formato.
 
-Para cruzar registros internos, importa un CSV con columnas `Fecha`, `Descripción` y `Valor` firmado (débitos negativos, créditos positivos), o `Fecha`, `Descripción`, `Débito` y `Crédito`. `Referencia`/`Documento` es opcional. La conciliación compara cuenta, valor y fecha (±3 días); si hay más de un candidato equivalente, lo deja pendiente para revisión manual. Los ajustes bancarios quedan como propuestas pendientes; no se contabilizan sin aprobación.
-
-## Incluye
-
-- Diseño responsive de ancho completo, con Plus Jakarta Sans local.
-- Encabezados y rótulos de resumen propios del PDF seleccionado.
-- Búsqueda, paginación, exportación CSV y Excel `.xlsx`.
-- Verificación de extracción: cobertura de páginas, encabezado, resumen, conteo cuando el PDF lo informa, secuencia de saldos y cuadre con el saldo final.
-- Sin base de datos no hay cruce contra contabilidad interna; por eso la app informa la conciliación contable como no configurada y no marca el extracto como “conciliado”.
-- PDF de hasta 25 MB; no se guarda el archivo.
-
-Los PDF escaneados todavía requieren OCR. Revisa los datos contra el documento original, especialmente cuando el banco cambie el diseño del extracto.
-
-## Frontend
-
-Instalado con Next.js 16.4.5, React 19.3, Tailwind CSS 4.3, Lucide React y ExcelJS. La versión de producción se comprueba con:
-
-```powershell
-cd C:\Users\Gool\Desktop\FynConta\frontend
-npm run build
-```
+La interfaz usa Next.js 16, React 19, Tailwind CSS 4, ExcelJS y Plus Jakarta Sans local. La API usa FastAPI, PyMuPDF y PostgreSQL.

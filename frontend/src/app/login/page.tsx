@@ -34,7 +34,7 @@ export default function LoginPage() {
       </div>
       <div className="mt-9">
         <h1 className="text-2xl font-bold tracking-[-.04em] text-[#17251f]">{mode === "login" ? "Bienvenido" : "Crea tu cuenta"}</h1>
-        <p className="mt-2 text-sm leading-6 text-[#78847d]">{mode === "login" ? "Ingresa para revisar tus extractos y conciliaciones." : "Tu espacio privado para extractos y conciliaciones."}</p>
+        <p className="mt-2 text-sm leading-6 text-[#78847d]">{mode === "login" ? "Ingresa para consultar y extraer tus extractos bancarios." : "Crea tu espacio privado para procesar extractos bancarios."}</p>
       </div>
       <form onSubmit={submit} className="mt-7 space-y-4">
         <label className="block"><span className="mb-1.5 block text-xs font-semibold text-[#435148]">Correo electrónico</span>

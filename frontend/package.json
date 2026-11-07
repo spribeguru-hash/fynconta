@@ -6,9 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint",
-    "db:migrate": "python ../app/migrate.py upgrade",
-    "db:migrate:status": "python ../app/migrate.py status"
+    "lint": "eslint"
   },
   "dependencies": {
     "exceljs": "^4.4.0",

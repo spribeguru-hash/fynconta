@@ -1,29 +1,14 @@
 "use client";
 
-import ExcelJS from "exceljs";
 import { useRouter } from "next/navigation";
-import Link from "next/link";
 import {
-  ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, Building2, Check,
-  ChevronDown, CircleAlert, FileSpreadsheet, FileText, Landmark, LoaderCircle,
-  Search, ShieldCheck, Sparkles, Wallet, X,
+  ArrowDownToLine, ArrowRight, ArrowUpRight, Building2, Check, ChevronDown, CircleAlert,
+  FileSpreadsheet, FileText, Landmark, LoaderCircle, ShieldCheck, Sparkles, Wallet, X,
 } from "lucide-react";
-import { ChangeEvent, DragEvent, useEffect, useMemo, useRef, useState } from "react";
-
-type Bank = "bancolombia" | "nequi" | "bbva";
-type Movement = { date: string; description: string; branch?: string; document?: string; debit: number; credit: number; balance: number | null };
-type SummaryRow = { label: string; count?: string; value: string };
-type DetailPanel = { title: string; rows: { label: string; value: string }[] };
-type ExtractResult = {
-  bank: Bank; filename: string; pages: number; count: number; transactions: Movement[];
-  summary: Record<string, number>; header: Record<string, string>;
-  presentation: { document_title: string; summary_title: string; header_panels: DetailPanel[]; summary_rows: SummaryRow[] };
-  verification: { status: string; difference: number | null; missing_header_fields: string[] };
-  persistence?: { status: string; statement_id?: number; already_saved?: boolean; detail?: string; reason?: string };
-  reconciliation?: { status: string; statement_id?: number; reason?: string };
-};
-type StatementWorkflow = { status?: string; movements_reconciled?: number; difference?: number | null; posting?: { generated: number; pending: number; processed?: number; details?: unknown[] } };
-type StatementListItem = { id: number; bank: Bank; source_filename: string; customer_name: string | null; period_start: string | null; period_end: string | null; movement_count: number; reconciliation_status: string | null };
+import { ChangeEvent, DragEvent, useEffect, useRef, useState } from "react";
+import type { Bank, ExtractResult } from "@/lib/statement-types";
+import { StatementWorkflow } from "./statement-workflow";
+type StatementListItem = { id: number; bank: Bank; source_filename: string; customer_name: string | null; period_start: string | null; period_end: string | null; movement_count: number };
 
 const banks: { id: Bank; label: string; monogram: string; tone: string }[] = [
   { id: "bancolombia", label: "Bancolombia", monogram: "B", tone: "bg-amber-50 text-amber-800" },
@@ -31,44 +16,18 @@ const banks: { id: Bank; label: string; monogram: string; tone: string }[] = [
   { id: "bbva", label: "BBVA", monogram: "BB", tone: "bg-blue-50 text-blue-700" },
 ];
 const money = (value: number | null | undefined) => value == null ? "—" : new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
-const fmtNumber = (value: number) => new Intl.NumberFormat("es-CO", { maximumFractionDigits: 2 }).format(value);
 const bankLabel = (id: Bank) => banks.find((bank) => bank.id === id)?.label ?? id;
-function downloadBlob(name: string, blob: Blob) {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = name;
-  anchor.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 500);
-}
 
 export default function Home() {
   const router = useRouter();
   const [bank, setBank] = useState<Bank>("bancolombia");
   const [file, setFile] = useState<File | null>(null);
   const [result, setResult] = useState<ExtractResult | null>(null);
-  const [query, setQuery] = useState("");
-  const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
-  const [accountingBusy, setAccountingBusy] = useState(false);
-  const [accountingError, setAccountingError] = useState("");
-  const [accountingNotice, setAccountingNotice] = useState("");
-  const [workflow, setWorkflow] = useState<StatementWorkflow | null>(null);
   const [history, setHistory] = useState<StatementListItem[]>([]);
   const [historyError, setHistoryError] = useState("");
   const [error, setError] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
-  const pageSize = 15;
-  const bankInfo = banks.find((item) => item.id === (result?.bank ?? bank)) ?? banks[0];
-
-  const filtered = useMemo(() => {
-    const rows = result?.transactions ?? [];
-    const q = query.trim().toLocaleLowerCase("es");
-    if (!q) return rows;
-    return rows.filter((row) => Object.values(row).join(" ").toLocaleLowerCase("es").includes(q));
-  }, [result, query]);
-  const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const shown = filtered.slice((page - 1) * pageSize, page * pageSize);
   const summary = result?.summary ?? {};
   const verified = result?.verification?.status === "extraccion_completa";
 
@@ -97,8 +56,7 @@ export default function Home() {
       const response = await fetch(`/api/statements/${id}`, { cache: "no-store" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail ?? "No se pudo cargar el extracto.");
-      setResult(data as ExtractResult); setBank(data.bank); setWorkflow(null); setAccountingError(""); setAccountingNotice("");
-      setQuery(""); setPage(1);
+      setResult(data as ExtractResult); setBank(data.bank);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "No se pudo cargar el extracto."); }
     finally { setBusy(false); }
   }
@@ -123,81 +81,18 @@ export default function Home() {
       const response = await fetch("/api/upload", { method: "POST", body: form });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail ?? "No se pudo leer el extracto.");
-      setResult(data as ExtractResult);
-      setWorkflow(null); setAccountingError(""); setAccountingNotice("");
-      setQuery(""); setPage(1);
+      let extracted = data as ExtractResult;
+      const statementId = extracted.persistence?.statement_id;
+      if (statementId) {
+        const saved = await fetch(`/api/statements/${statementId}`, { cache: "no-store" });
+        if (saved.ok) extracted = await saved.json() as ExtractResult;
+      }
+      setResult(extracted);
+      setBank(extracted.bank);
       void loadHistory();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "No se pudo procesar el archivo.");
     } finally { setBusy(false); }
-  }
-
-  async function reconcileAll() {
-    const statementId = result?.persistence?.statement_id;
-    if (!statementId) {
-      setAccountingError("El extracto debe quedar guardado antes de conciliarlo. Revisa la conexión con PostgreSQL.");
-      return;
-    }
-    setAccountingBusy(true); setAccountingError(""); setAccountingNotice("");
-    try {
-      const response = await fetch(`/api/statements/${statementId}/reconcile-all`, { method: "POST" });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail ?? "No se pudo conciliar el extracto.");
-      setWorkflow((current) => ({ ...current, ...data }));
-      setAccountingNotice(data.status === "reconciled"
-        ? `${data.movements_reconciled} movimientos verificados · saldo calculado ${money(data.calculated_closing_balance)} coincide con el extracto.`
-        : `Se verificaron ${data.movements_reconciled} movimientos, pero la fórmula no cuadra. Diferencia: ${money(data.difference)}; saldo calculado: ${money(data.calculated_closing_balance)} · saldo del extracto: ${money(data.closing_balance)}.`);
-    } catch (cause) {
-      setAccountingError(cause instanceof Error ? cause.message : "No se pudo ejecutar el cruce.");
-    } finally { setAccountingBusy(false); }
-  }
-
-  async function generatePendingEntries() {
-    const statementId = result?.persistence?.statement_id;
-    if (!statementId) { setAccountingError("El extracto debe quedar guardado antes de generar asientos."); return; }
-    if (!window.confirm(`Se procesarán los ${result?.count ?? 0} movimientos del extracto con las reglas PUC y terceros configurados. ¿Continuar?`)) return;
-    setAccountingBusy(true); setAccountingError(""); setAccountingNotice("");
-    try {
-      const response = await fetch(`/api/accounting/statements/${statementId}/post-pending`, { method: "POST" });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail ?? "No se pudieron generar los asientos.");
-      const posting = data.posting as { generated: number; pending: number };
-      setWorkflow((current) => ({ ...current, posting }));
-      setAccountingNotice(`${posting.generated} asientos generados${posting.pending ? ` · ${posting.pending} requieren completar regla, cuenta, tercero o datos` : ""}.`);
-    } catch (cause) {
-      setAccountingError(cause instanceof Error ? cause.message : "No se pudieron generar los asientos.");
-    } finally { setAccountingBusy(false); }
-  }
-
-  function exportCsv() {
-    if (!result) return;
-    const headers = ["Fecha", "Descripción", "Sucursal", "Documento", "Débito", "Crédito", "Saldo"];
-    // Keep the bank's cash-flow sign in exports: debits decrease the account.
-    const rows = result.transactions.map((row) => [row.date, row.description, row.branch ?? "", row.document ?? "", row.debit ? -Math.abs(row.debit) : 0, row.credit ? Math.abs(row.credit) : 0, row.balance ?? ""]);
-    const csv = [headers, ...rows].map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(",")).join("\r\n");
-    downloadBlob("fynconta-movimientos.csv", new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }));
-  }
-
-  async function exportExcel() {
-    if (!result) return;
-    const workbook = new ExcelJS.Workbook();
-    workbook.creator = "FynConta";
-    const sheet = workbook.addWorksheet("Movimientos", { views: [{ state: "frozen", ySplit: 1 }] });
-    sheet.columns = [
-      { header: "Fecha", key: "date", width: 15 }, { header: "Descripción", key: "description", width: 48 },
-      { header: "Sucursal", key: "branch", width: 24 }, { header: "Documento", key: "document", width: 18 },
-      { header: "Débito", key: "debit", width: 18 }, { header: "Crédito", key: "credit", width: 18 }, { header: "Saldo", key: "balance", width: 18 },
-    ];
-    sheet.addRows(result.transactions.map((row) => ({
-      ...row,
-      debit: row.debit ? -Math.abs(row.debit) : 0,
-      credit: row.credit ? Math.abs(row.credit) : 0,
-    })));
-    sheet.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
-    sheet.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF176B50" } };
-    ["debit", "credit", "balance"].forEach((key) => { const col = sheet.getColumn(key); col.numFmt = '"$" #,##0.00;[Red]-"$" #,##0.00;"—"'; });
-    const buffer = await workbook.xlsx.writeBuffer();
-    downloadBlob("fynconta-movimientos.xlsx", new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
   }
 
   const title = result?.presentation.document_title ?? "Extractos";
@@ -215,7 +110,7 @@ export default function Home() {
         </button>
         <div className="mt-auto rounded-2xl border border-[#e8eee9] bg-[#f9fbf9] p-4">
           <div className="flex items-center gap-2 text-[12px] font-semibold"><ShieldCheck size={16} className="text-[#176b50]" /> Procesamiento privado</div>
-          <p className="mt-2 text-[11px] leading-5 text-[#7d8982]">Se guardan los datos extraídos y los cruces para continuar la conciliación.</p>
+          <p className="mt-2 text-[11px] leading-5 text-[#7d8982]">Puedes volver a consultar los datos extraídos de tus extractos.</p>
         </div>
         <div className="mt-5 border-t border-[#edf0ee] pt-4 text-[11px] text-[#9aa39e]">FynConta · Workspace local</div>
       </aside>
@@ -235,7 +130,7 @@ export default function Home() {
 
         <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
           <div>
-            <div className="mb-1.5 flex items-center gap-2 text-[10px] font-bold uppercase tracking-[.16em] text-[#176b50]"><Sparkles size={13} /> Centro financiero</div>
+            <div className="mb-1.5 flex items-center gap-2 text-[10px] font-bold uppercase tracking-[.16em] text-[#176b50]"><Sparkles size={13} /> Extractos bancarios</div>
             <h1 className="text-[26px] font-bold leading-tight tracking-[-.045em] text-[#17251f] sm:text-[32px]">{title}</h1>
             <p className="mt-1 text-[12px] text-[#7c8881]">{result ? `${bankLabel(result.bank)} · ${result.filename}` : "Tus extractos, listos para revisar."}</p>
           </div>
@@ -289,20 +184,6 @@ export default function Home() {
           </section>
 
           <section className="mb-4 overflow-hidden rounded-2xl border border-[#e5eae6] bg-white shadow-[0_1px_2px_rgba(20,40,30,.025)]">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e9edeb] bg-[#fcfdfc] px-4 py-3">
-              <div><h2 className="text-[12px] font-bold text-[#34443b]">Conciliación del extracto</h2><p className="mt-1 text-[10px] text-[#7c8881]">Valida el saldo del banco y genera comprobantes para sus movimientos.</p></div>
-              {result.persistence?.status === "saved" ? <span className="rounded-full bg-[#edf6f1] px-2.5 py-1 text-[9px] font-bold text-[#176b50]">Extracto guardado · #{result.persistence.statement_id}</span> : <span className="rounded-full bg-amber-50 px-2.5 py-1 text-[9px] font-bold text-amber-800">Guarda el extracto para habilitar acciones</span>}
-            </div>
-            <div className="flex flex-wrap items-center gap-2 p-4">
-              <button onClick={() => void reconcileAll()} disabled={accountingBusy || result.persistence?.status !== "saved"} className="flex h-10 items-center gap-2 rounded-lg bg-[#176b50] px-4 text-[10px] font-bold text-white hover:bg-[#12583f] disabled:cursor-not-allowed disabled:opacity-45"><Check size={14}/>{accountingBusy ? "Procesando…" : workflow?.status === "reconciled" ? "Conciliado" : "Conciliar todo"}</button>
-              <button onClick={() => void generatePendingEntries()} disabled={accountingBusy || result.persistence?.status !== "saved"} className="flex h-10 items-center gap-2 rounded-lg border border-[#d9e7de] bg-[#f7fbf8] px-4 text-[10px] font-bold text-[#176b50] hover:bg-[#edf6f1] disabled:cursor-not-allowed disabled:opacity-45"><FileSpreadsheet size={14}/>{accountingBusy ? "Generando…" : "Generar asientos"}</button>
-              <Link href="/accounting" className="ml-auto text-[10px] font-semibold text-[#176b50] hover:underline">Configurar reglas PUC y terceros →</Link>
-              {accountingError && <div className="w-full rounded-lg bg-[#fff3f1] px-3 py-2 text-[10px] font-medium text-[#b54137]">{accountingError}</div>}
-              {accountingNotice && <div className="w-full rounded-lg border border-[#dcebe2] bg-[#f3faf6] px-3 py-2 text-[10px] font-medium text-[#176b50]">{accountingNotice}</div>}
-            </div>
-          </section>
-
-          <section className="mb-4 overflow-hidden rounded-2xl border border-[#e5eae6] bg-white shadow-[0_1px_2px_rgba(20,40,30,.025)]">
             <div className="flex items-center gap-2 border-b border-[#e9edeb] bg-[#fcfdfc] px-4 py-3"><div className="grid size-7 place-items-center rounded-lg bg-[#edf6f1] text-[#176b50]"><FileSpreadsheet size={15} /></div><h2 className="text-[12px] font-bold text-[#34443b]">{result.presentation.summary_title}</h2><span className="ml-auto rounded-full bg-[#f0f3f1] px-2.5 py-1 text-[9px] font-bold text-[#7b8780]">{result.presentation.summary_rows.length} conceptos</span></div>
             <div className="grid gap-x-5 px-3 sm:grid-cols-2 sm:px-4">{result.presentation.summary_rows.map((row, index) => <div key={`${row.label}-${index}`} className="grid min-w-0 grid-cols-[minmax(0,1fr)_38px_minmax(90px,auto)] items-center gap-2 border-b border-[#f0f2f1] py-2.5 last:border-0 sm:[&:nth-last-child(-n+2)]:border-0">
               <span className="truncate text-[10px] font-semibold text-[#59675f] sm:text-[11px]" title={row.label}>{row.label}</span><span className="text-right text-[10px] tabular-nums text-[#86918b]">{row.count}</span><span className="text-right text-[11px] font-semibold tabular-nums text-[#26372e] sm:text-[12px]">{row.value}</span>
@@ -310,28 +191,8 @@ export default function Home() {
           </section>
         </>}
 
-        <section className="overflow-hidden rounded-2xl border border-[#e5eae6] bg-white shadow-[0_1px_2px_rgba(20,40,30,.025)]">
-          <div className="flex flex-col gap-3 border-b border-[#e9edeb] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-center gap-2.5"><div className={`grid size-8 place-items-center rounded-lg text-[10px] font-extrabold ${bankInfo.tone}`}>{bankInfo.monogram}</div><div><h2 className="text-[13px] font-bold text-[#26372e]">Movimientos</h2><p className="mt-0.5 text-[10px] text-[#89948d]">{result ? `${fmtNumber(result.count)} registros · ${result.pages} páginas` : "Cargue un extracto para ver los registros"}</p></div></div>
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="relative min-w-0 flex-1 sm:w-52 sm:flex-none"><Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#97a19b]" /><input value={query} onChange={(e) => { setQuery(e.target.value); setPage(1); }} placeholder="Buscar movimiento" className="h-9 w-full rounded-lg border border-[#e5eae6] bg-white pl-9 pr-3 text-[11px] outline-none placeholder:text-[#a5aea8] focus:border-[#8ebca3]" /></label>
-              <button onClick={exportCsv} disabled={!result} className="flex h-9 items-center gap-1.5 rounded-lg border border-[#e2e8e3] px-3 text-[10px] font-semibold text-[#506056] transition hover:bg-[#f7faf8] disabled:opacity-40"><ArrowDownToLine size={13} /> CSV</button>
-              <button onClick={() => void exportExcel()} disabled={!result} className="flex h-9 items-center gap-1.5 rounded-lg border border-[#e2e8e3] px-3 text-[10px] font-semibold text-[#506056] transition hover:bg-[#f7faf8] disabled:opacity-40"><FileSpreadsheet size={13} /> Excel</button>
-            </div>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[850px] border-collapse text-left">
-              <thead><tr className="bg-[#f8faf8] text-[9px] font-bold uppercase tracking-[.12em] text-[#8a968e]"><th className="px-4 py-3">Fecha</th><th className="px-4 py-3">Descripción</th><th className="px-3 py-3">Sucursal</th><th className="px-3 py-3">Documento</th><th className="px-3 py-3 text-right">Débito</th><th className="px-3 py-3 text-right">Crédito</th><th className="px-4 py-3 text-right">Saldo</th></tr></thead>
-              <tbody className="divide-y divide-[#f0f2f1]">
-                {shown.map((row, index) => <tr key={`${row.date}-${row.description}-${index}`} className="transition hover:bg-[#f8fbf9] even:bg-[#fcfdfc]"><td className="whitespace-nowrap px-4 py-3 text-[10px] font-medium tabular-nums text-[#69766e]">{row.date}</td><td className="max-w-[380px] truncate px-4 py-3 text-[10px] font-semibold text-[#34443b]" title={row.description}>{row.description}</td><td className="max-w-36 truncate px-3 py-3 text-[10px] text-[#76827a]">{row.branch || "—"}</td><td className="px-3 py-3 text-[10px] tabular-nums text-[#76827a]">{row.document || "—"}</td><td className="whitespace-nowrap px-3 py-3 text-right text-[10px] font-medium tabular-nums text-[#a45a53]">{row.debit ? money(row.debit) : "—"}</td><td className="whitespace-nowrap px-3 py-3 text-right text-[10px] font-semibold tabular-nums text-[#168457]">{row.credit ? money(row.credit) : "—"}</td><td className="whitespace-nowrap px-4 py-3 text-right text-[10px] font-semibold tabular-nums text-[#293a31]">{money(row.balance)}</td></tr>)}
-              </tbody>
-            </table>
-            {!result && <div className="flex min-h-48 flex-col items-center justify-center px-4 text-center"><div className="grid size-10 place-items-center rounded-full bg-[#f3f7f4] text-[#789286]"><FileText size={18} /></div><p className="mt-3 text-[12px] font-semibold text-[#46554c]">Sin movimientos por ahora</p><p className="mt-1 text-[10px] text-[#929c95]">Selecciona el banco y carga el PDF.</p></div>}
-            {result && shown.length === 0 && <div className="py-12 text-center text-[11px] text-[#88938c]">No hay movimientos que coincidan con la búsqueda.</div>}
-          </div>
-          {result && <div className="flex items-center justify-between border-t border-[#edf0ee] px-4 py-3"><span className="text-[10px] text-[#89948d]">{filtered.length ? `Mostrando ${((page - 1) * pageSize) + 1}–${Math.min(page * pageSize, filtered.length)} de ${fmtNumber(filtered.length)}` : "0 resultados"}</span><div className="flex items-center gap-2"><button onClick={() => setPage(Math.max(1, page - 1))} disabled={page <= 1} aria-label="Página anterior" className="grid size-8 place-items-center rounded-lg border border-[#e5eae6] text-[#627068] hover:bg-[#f8faf8] disabled:opacity-35"><ArrowLeft size={14} /></button><span className="min-w-12 text-center text-[10px] font-semibold tabular-nums text-[#637067]">{page} / {pages}</span><button onClick={() => setPage(Math.min(pages, page + 1))} disabled={page >= pages} aria-label="Página siguiente" className="grid size-8 place-items-center rounded-lg border border-[#e5eae6] text-[#627068] hover:bg-[#f8faf8] disabled:opacity-35"><ArrowRight size={14} /></button></div></div>}
-        </section>
-        <footer className="mt-3 flex flex-wrap items-center justify-between gap-2 px-1 text-[9px] text-[#9aa39d]"><span>FynConta · Panel de extractos</span><span className="inline-flex items-center gap-1.5"><ShieldCheck size={12} /> Extractos y conciliaciones en PostgreSQL</span></footer>
+        {result ? <StatementWorkflow result={result} onRefresh={setResult} /> : <section className="flex min-h-48 flex-col items-center justify-center rounded-2xl border border-[#e5eae6] bg-white px-4 text-center"><div className="grid size-10 place-items-center rounded-full bg-[#f3f7f4] text-[#789286]"><FileText size={18} /></div><p className="mt-3 text-[12px] font-semibold text-[#46554c]">Sin movimientos por ahora</p><p className="mt-1 text-[10px] text-[#929c95]">Selecciona el banco y carga el PDF.</p></section>}
+        <footer className="mt-3 flex flex-wrap items-center justify-between gap-2 px-1 text-[9px] text-[#9aa39d]"><span>FynConta · Panel de extractos</span><span className="inline-flex items-center gap-1.5"><ShieldCheck size={12} /> Tus extracciones guardadas</span></footer>
       </main>
     </div>
   );

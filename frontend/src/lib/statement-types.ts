@@ -1,0 +1,34 @@
+export type Bank = "bancolombia" | "nequi" | "bbva";
+export type Movement = {
+  id?: number;
+  date: string;
+  description: string;
+  branch?: string;
+  document?: string;
+  debit: number;
+  credit: number;
+  balance: number | null;
+  puc_account?: string;
+  puc_name?: string;
+  category?: string;
+  confidence?: number;
+  third_party_name?: string;
+  third_party_id?: string;
+  status?: "pendiente" | "clasificado" | "conciliado";
+  notes?: string;
+};
+export type SummaryRow = { label: string; count?: string; value: string };
+export type DetailPanel = { title: string; rows: { label: string; value: string }[] };
+export type ExtractResult = {
+  statement_id?: number;
+  bank: Bank;
+  filename: string;
+  pages: number;
+  count: number;
+  transactions: Movement[];
+  summary: Record<string, number>;
+  header: Record<string, string>;
+  presentation: { document_title: string; summary_title: string; header_panels: DetailPanel[]; summary_rows: SummaryRow[] };
+  verification: { status: string; difference: number | null; missing_header_fields: string[] };
+  persistence?: { status: string; statement_id?: number; already_saved?: boolean; detail?: string; reason?: string };
+};
