@@ -30,9 +30,24 @@ const bankNits: Record<string, string> = { bbva: "860003020", bancolombia: "8909
 const bankNames: Record<string, string> = { bbva: "BBVA", bancolombia: "Bancolombia", nequi: "Nequi" };
 const cents = (value: string | number | null | undefined) => Math.round((Number(value) || 0) * 100);
 const money = (value: number) => new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
-const formatDate = (value: string | null | undefined) => {
-  const match = (value ?? "").slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  return match ? `${match[3]}/${match[2]}/${match[1]}` : "";
+const formatDate = (value: string | null | undefined, periodStart?: string, periodEnd?: string) => {
+  const raw = (value ?? "").trim();
+  const iso = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) return `${iso[3].padStart(2, "0")}/${iso[2].padStart(2, "0")}/${iso[1]}`;
+
+  const local = raw.match(/^(\d{1,2})[/.\-](\d{1,2})(?:[/.\-](\d{2,4}))?$/);
+  if (!local) return "";
+  const day = Number(local[1]);
+  const month = Number(local[2]);
+  let year = local[3] ? Number(local[3]) : Number((periodStart ?? periodEnd ?? "").match(/(?:^|\D)(\d{4})(?:\D|$)/)?.[1]);
+  if (year > 0 && year < 100) year += year < 50 ? 2000 : 1900;
+  const startYear = Number((periodStart ?? "").match(/(?:^|\D)(\d{4})(?:\D|$)/)?.[1]);
+  const endYear = Number((periodEnd ?? "").match(/(?:^|\D)(\d{4})(?:\D|$)/)?.[1]);
+  const startText = periodStart ?? "";
+  const startMonth = Number(startText.match(/^\d{4}[-/](\d{1,2})[-/]/)?.[1] ?? startText.match(/^\d{1,2}[-/](\d{1,2})[-/]\d{4}$/)?.[1]);
+  if (!local[3] && startYear && endYear > startYear && month < startMonth) year = endYear;
+  if (!year || month < 1 || month > 12 || day < 1 || day > new Date(year, month, 0).getDate()) return "";
+  return `${String(day).padStart(2, "0")}/${String(month).padStart(2, "0")}/${year}`;
 };
 
 type Reconciliation = { expected: number; closing: number; difference: number; status: "cuadra" | "diferencia" | "incompleto"; movementDifference: number };
@@ -142,26 +157,27 @@ async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target
   const wb = new ExcelJS.Workbook();
   wb.creator = "FynConta";
   const sheet = wb.addWorksheet(target === "siigo" ? "Comprobantes" : target === "worldoffice" ? "Movimientos" : target === "universal" ? "Libro Diario" : "Asientos", { views: [{ state: "frozen", ySplit: 1 }] });
+  const voucherDate = (value: string) => formatDate(value, result.header.period_start, result.header.period_end);
   if (target === "siigo") {
     sheet.addRow(["Código comprobante", "Consecutivo", "Fecha elaboración", "Sigla moneda", "Tasa de cambio", "Código cuenta contable", "Identificación tercero", "Sucursal", "Descripción", "Débito", "Crédito"]);
     [18, 14, 16, 12, 14, 20, 22, 10, 36, 16, 16].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
-    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.type === "CI" ? "RC" : "CE", voucher.number, formatDate(voucher.date), "COP", 1, line.code, line.nit || "222222222222", "0", line.description.slice(0, 100), line.debit ? line.debit / 100 : 0, line.credit ? line.credit / 100 : 0]);
+    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.type === "CI" ? "RC" : "CE", voucher.number, voucherDate(voucher.date), "COP", 1, line.code, line.nit || "222222222222", "0", line.description.slice(0, 100), line.debit ? line.debit / 100 : 0, line.credit ? line.credit / 100 : 0]);
   } else if (target === "worldoffice") {
     sheet.addRow(["Documento", "Consecutivo", "Fecha", "Código Cuenta", "Identificación Tercero", "Nombre Tercero", "Centro Costos", "Débito", "Crédito", "Concepto"]);
     [14, 14, 14, 18, 20, 30, 16, 16, 16, 40].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
-    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.type, voucher.number, formatDate(voucher.date), line.code, line.nit, line.thirdParty, "Oficina Principal", line.debit ? line.debit / 100 : "", line.credit ? line.credit / 100 : "", line.description]);
+    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.type, voucher.number, voucherDate(voucher.date), line.code, line.nit, line.thirdParty, "Oficina Principal", line.debit ? line.debit / 100 : "", line.credit ? line.credit / 100 : "", line.description]);
   } else if (target === "helisa") {
     sheet.addRow(["Documento", "Número", "Fecha", "Cuenta Contable", "NIT / Cédula", "Nombre Contacto", "Débito", "Crédito", "Detalle"]);
     [14, 12, 14, 18, 20, 28, 16, 16, 42].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
-    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.type, voucher.number, formatDate(voucher.date), line.code, line.nit, line.thirdParty, line.debit ? line.debit / 100 : 0, line.credit ? line.credit / 100 : 0, line.description]);
+    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.type, voucher.number, voucherDate(voucher.date), line.code, line.nit, line.thirdParty, line.debit ? line.debit / 100 : 0, line.credit ? line.credit / 100 : 0, line.description]);
   } else if (target === "universal") {
     sheet.addRow(["Consecutivo", "Tipo Comprobante", "Fecha", "Código PUC", "Nombre Cuenta PUC", "NIT Tercero", "Razón Social Tercero", "Débito (COP)", "Crédito (COP)", "Concepto / Descripción", "Centro de Costo"]);
     [14, 18, 14, 16, 28, 20, 30, 18, 18, 38, 18].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
-    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.number, voucher.type === "CI" ? "Comprobante de Ingreso (CI)" : "Comprobante de Egreso (CE)", formatDate(voucher.date), line.code, line.name, line.nit, line.thirdParty, line.debit ? line.debit / 100 : 0, line.credit ? line.credit / 100 : 0, line.description, "Oficina Principal"]);
+    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.number, voucher.type === "CI" ? "Comprobante de Ingreso (CI)" : "Comprobante de Egreso (CE)", voucherDate(voucher.date), line.code, line.name, line.nit, line.thirdParty, line.debit ? line.debit / 100 : 0, line.credit ? line.credit / 100 : 0, line.description, "Oficina Principal"]);
   } else {
     sheet.addRow(["Tipo documento", "Consecutivo", "Fecha", "Fecha vencimiento", "Codigo cuenta", "Identificación del contacto", "Centro costo", "Debito", "Credito", "Base", "Descripcion", "Descripcion movimiento"]);
     [14, 12, 12, 16, 14, 20, 20, 16, 16, 12, 30, 34].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
-    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.type, voucher.number, formatDate(voucher.date), formatDate(voucher.date), line.code, line.nit, "Oficina Principal", line.debit ? line.debit / 100 : "", line.credit ? line.credit / 100 : "", "", line.description, voucher.description]);
+    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.type, voucher.number, voucherDate(voucher.date), voucherDate(voucher.date), line.code, line.nit, "Oficina Principal", line.debit ? line.debit / 100 : "", line.credit ? line.credit / 100 : "", "", line.description, voucher.description]);
   }
   setHeader(sheet, target === "siigo" ? "FFE0F2FE" : target === "worldoffice" ? "FFF3E8FF" : target === "helisa" ? "FFFEF3C7" : "FFDCFCE7");
   const moneyColumns = target === "siigo" ? [10, 11] : target === "worldoffice" ? [8, 9] : target === "helisa" ? [7, 8] : target === "universal" ? [8, 9] : [8, 9];
