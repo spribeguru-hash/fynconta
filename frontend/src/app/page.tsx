@@ -98,14 +98,14 @@ export default function Home() {
   const title = result?.presentation.document_title ?? "Extractos";
 
   return (
-    <div className="min-h-screen xl:flex">
-      <aside className="sticky top-0 hidden h-screen w-[248px] shrink-0 flex-col border-r border-[#e6ebe7] bg-white px-5 py-6 xl:flex">
+    <div className="dark-theme min-h-screen xl:flex">
+      <aside className="sticky top-0 hidden h-screen w-[224px] shrink-0 flex-col border-r border-[#e6ebe7] bg-white px-4 py-5 xl:flex">
         <div className="flex items-center gap-3 px-1">
           <div className="grid size-10 place-items-center rounded-xl bg-[#176b50] text-sm font-extrabold text-white">F</div>
           <div><div className="text-[17px] font-extrabold tracking-[-.04em] text-[#17251f]">fynconta</div><div className="text-[10px] font-semibold uppercase tracking-[.16em] text-[#8b9690]">Finanzas claras</div></div>
         </div>
         <div className="mt-10 px-2 text-[10px] font-bold uppercase tracking-[.16em] text-[#98a29c]">Espacio de trabajo</div>
-        <button className="mt-3 flex w-full items-center gap-3 rounded-xl bg-[#edf6f1] px-3.5 py-3 text-left text-[13px] font-semibold text-[#176b50]">
+        <button className="relative mt-3 flex w-full items-center gap-3 rounded-xl bg-[#edf6f1] px-3.5 py-3 text-left text-[13px] font-semibold text-[#176b50] before:absolute before:bottom-2 before:left-0 before:top-2 before:w-0.5 before:rounded-full before:bg-[#ff6500]">
           <FileText size={17} strokeWidth={1.8} /> Extractos bancarios
         </button>
         <div className="mt-auto rounded-2xl border border-[#e8eee9] bg-[#f9fbf9] p-4">
@@ -115,7 +115,7 @@ export default function Home() {
         <div className="mt-5 border-t border-[#edf0ee] pt-4 text-[11px] text-[#9aa39e]">FynConta · Workspace local</div>
       </aside>
 
-      <main className="min-w-0 w-full flex-1 px-3 pb-8 pt-4 sm:px-5 lg:px-7 xl:px-8 2xl:px-10">
+      <main className="mx-auto min-w-0 w-full max-w-[1720px] flex-1 px-3 pb-8 pt-4 sm:px-5 lg:px-7 xl:px-8 2xl:px-10">
         <header className="mb-6 flex min-h-11 items-center justify-between gap-3">
           <div className="flex items-center gap-3 xl:hidden">
             <div className="grid size-9 place-items-center rounded-xl bg-[#176b50] text-sm font-extrabold text-white">F</div>

@@ -9,17 +9,17 @@
 }
 
 :root {
-  color-scheme: light;
-  --ink: #17251f;
-  --muted: #78847d;
-  --line: #e8ece9;
-  --surface: #ffffff;
-  --canvas: #f5f7f5;
-  --green: #176b50;
+  color-scheme: dark;
+  --ink: #f4f4f5;
+  --muted: #a1a1aa;
+  --line: #27272a;
+  --surface: #141417;
+  --canvas: #09090b;
+  --accent: #ff6500;
 }
 
 * { box-sizing: border-box; }
-html { min-width: 320px; background: var(--canvas); }
+html { min-width: 320px; background: var(--canvas); color-scheme: dark; }
 body {
   margin: 0;
   background: var(--canvas);
@@ -29,7 +29,68 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 button, input, select { font: inherit; }
-::selection { background: #c8e6d8; color: #17392d; }
+::selection { background: #7c2d12; color: #fff7ed; }
+
+.dark-theme {
+  position: relative;
+  isolation: isolate;
+  min-height: 100vh;
+  background:
+    radial-gradient(ellipse at 82% -15%, rgb(255 101 0 / 8%), transparent 38%),
+    #09090b;
+  color: #f4f4f5;
+  color-scheme: dark;
+}
+
+/* Bring the existing Tailwind UI onto one dark surface system. */
+.dark-theme [class~="bg-white"],
+.dark-theme [class*="bg-[#"] {
+  background-color: #141417 !important;
+}
+.dark-theme [class*="bg-[#176b50"] {
+  background-color: #f26a21 !important;
+}
+.dark-theme [class*="hover:bg-[#12583f"]:hover {
+  background-color: #e85d04 !important;
+}
+.dark-theme [class*="hover:border-[#7ab49a"]:hover {
+  border-color: #fb923c !important;
+}
+.dark-theme [class*="border-[#"] {
+  border-color: rgb(63 63 70 / 72%) !important;
+}
+.dark-theme [class*="text-[#"] {
+  color: #a1a1aa !important;
+}
+.dark-theme [class*="text-[#176b50"] {
+  color: #ff853d !important;
+}
+.dark-theme [class*="text-[#17251f"],
+.dark-theme [class*="text-[#24332b"],
+.dark-theme [class*="text-[#25352c"],
+.dark-theme [class*="text-[#26372e"],
+.dark-theme [class*="text-[#34443b"] {
+  color: #f4f4f5 !important;
+}
+.dark-theme [class~="bg-amber-50"] { background-color: rgb(120 53 15 / 22%) !important; }
+.dark-theme [class~="text-amber-800"] { color: #fbbf70 !important; }
+.dark-theme [class~="border-amber-200"] { border-color: rgb(180 83 9 / 55%) !important; }
+.dark-theme [class~="bg-red-50"] { background-color: rgb(127 29 29 / 22%) !important; }
+.dark-theme [class~="text-red-700"] { color: #fca5a5 !important; }
+.dark-theme [class~="border-red-200"] { border-color: rgb(185 28 28 / 50%) !important; }
+.dark-theme [class~="bg-blue-50"] { background-color: rgb(30 58 138 / 24%) !important; }
+.dark-theme [class~="text-blue-700"] { color: #93c5fd !important; }
+.dark-theme [class~="bg-pink-50"] { background-color: rgb(131 24 67 / 24%) !important; }
+.dark-theme [class~="text-pink-700"] { color: #f9a8d4 !important; }
+.dark-theme [class~="bg-amber-50"] [class*="text-amber"],
+.dark-theme [class~="bg-red-50"] [class*="text-red"] { color: inherit; }
+.dark-theme input,
+.dark-theme select,
+.dark-theme textarea { color-scheme: dark; }
+.dark-theme input::placeholder { color: #71717a !important; }
+.dark-theme button:focus-visible,
+.dark-theme input:focus-visible,
+.dark-theme select:focus-visible { outline-color: #ff853d; }
 
 @theme inline {
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
