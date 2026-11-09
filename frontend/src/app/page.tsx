@@ -161,7 +161,7 @@ export default function Home() {
             {file && <button onClick={(e) => { e.stopPropagation(); setFile(null); if (inputRef.current) inputRef.current.value = ""; }} className="grid size-7 place-items-center rounded-lg text-dim hover:bg-surface hover:text-muted" aria-label="Quitar archivo"><X size={15} /></button>}
             <input ref={inputRef} type="file" accept="application/pdf,.pdf" className="hidden" onChange={onFileChange} />
           </div>
-          <button onClick={processFile} disabled={busy || !file} className="flex h-10 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-[12px] font-bold text-white shadow-sm transition hover:bg-orange-400 disabled:cursor-not-allowed disabled:opacity-45">
+          <button onClick={processFile} disabled={busy || !file} className="app-button-primary h-10 px-4 text-[12px] disabled:cursor-not-allowed disabled:opacity-45">
             {busy ? <LoaderCircle size={15} className="animate-spin" /> : <Sparkles size={15} />} {busy ? "Procesando…" : "Procesar extracto"} {!busy && <ArrowRight size={15} />}
           </button>
           {error && <div className="md:col-span-3 flex items-center gap-2 rounded-lg bg-negative/10 px-3 py-2 text-[11px] font-medium text-negative"><CircleAlert size={14} /> {error}</div>}

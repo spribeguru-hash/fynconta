@@ -3,22 +3,22 @@
 
 :root {
   color-scheme: dark;
-  --background: #09090b;
-  --sidebar: #0d0d10;
-  --surface: #121215;
-  --surface-raised: #18181c;
-  --surface-input: #0e0e11;
-  --foreground: #f5f5f6;
-  --muted: #a0a0a8;
-  --muted-dim: #71717a;
-  --border: rgb(255 255 255 / 8%);
-  --border-strong: rgb(255 255 255 / 12%);
-  --accent: #ff693b;
-  --accent-hover: #ff8058;
-  --positive: #91a888;
-  --negative: #d98b82;
-  --warning: #d7ad70;
-  --info: #91a8c1;
+  --background: #06152b;
+  --sidebar: #041126;
+  --surface: #0a203c;
+  --surface-raised: #102945;
+  --surface-input: #071a32;
+  --foreground: #f2f1ec;
+  --muted: #b1bdcb;
+  --muted-dim: #8492a5;
+  --border: rgb(205 218 236 / 10%);
+  --border-strong: rgb(205 218 236 / 15%);
+  --accent: #d5ad5c;
+  --accent-hover: #e8c978;
+  --positive: #9abda9;
+  --negative: #d5958c;
+  --warning: #e0c077;
+  --info: #a8bed8;
   --radius: 18px;
 }
 
@@ -35,7 +35,7 @@ body {
 }
 button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
-::selection { background: rgb(255 105 59 / 28%); color: #fff; }
+::selection { background: rgb(213 173 92 / 30%); color: #fff; }
 
 @theme inline {
   --font-sans: "Manrope Variable", Manrope, ui-sans-serif, system-ui, sans-serif;
@@ -84,7 +84,7 @@ button { cursor: pointer; }
     transition: border-color 160ms ease, background-color 160ms ease;
   }
   .app-field:focus,
-  .app-field:focus-visible { border-color: rgb(255 105 59 / 65%); }
+  .app-field:focus-visible { border-color: rgb(213 173 92 / 65%); }
   .app-field::placeholder { color: var(--muted-dim); }
   .app-button-primary {
     display: inline-flex;
@@ -95,8 +95,8 @@ button { cursor: pointer; }
     border: 1px solid transparent;
     border-radius: 12px;
     background: var(--accent);
-    color: #fff;
-    font-weight: 700;
+    color: #07172e;
+    font-weight: 750;
     transition: background-color 160ms ease, transform 160ms ease;
   }
   .app-button-primary:hover { background: var(--accent-hover); }
@@ -136,9 +136,9 @@ button { cursor: pointer; }
   }
   .app-nav-item:hover { background: rgb(255 255 255 / 4%); color: #f4f4f5; }
   .app-nav-item-active {
-    border-color: rgb(255 105 59 / 13%);
-    background: rgb(255 105 59 / 8%);
-    color: #ff9a78;
+    border-color: rgb(213 173 92 / 19%);
+    background: rgb(213 173 92 / 11%);
+    color: #f0d48e;
   }
   .app-nav-item-active::before {
     position: absolute;
@@ -153,8 +153,8 @@ button { cursor: pointer; }
   .app-table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: left; }
   .app-table th {
     border-bottom: 1px solid var(--border);
-    background: #151519;
-    color: #9898a1;
+    background: #0c2340;
+    color: #9eacbf;
     font-size: 10px;
     font-weight: 750;
     letter-spacing: .07em;
@@ -165,7 +165,7 @@ button { cursor: pointer; }
   .app-table tbody tr:hover { background: rgb(255 255 255 / 2%); }
   .app-table tbody tr:last-child td { border-bottom: 0; }
   .app-eyebrow {
-    color: #ff8e68;
+    color: #e3c474;
     font-size: 10px;
     font-weight: 800;
     letter-spacing: .15em;
