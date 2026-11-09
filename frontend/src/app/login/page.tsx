@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useState } from "react";
+import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { ArrowRight, LockKeyhole, Mail, ShieldCheck } from "lucide-react";
 
@@ -31,10 +32,11 @@ export default function LoginPage() {
       <div className="relative hidden min-h-[600px] flex-col justify-between overflow-hidden border-r border-zinc-800/70 bg-[#101013] p-10 lg:flex">
         <div className="pointer-events-none absolute -right-24 top-20 size-80 rounded-full bg-orange-600/10 blur-3xl" />
         <div className="relative flex items-center gap-3">
-          <div className="grid size-11 place-items-center rounded-2xl bg-gradient-to-br from-orange-500 to-orange-700 text-lg font-extrabold text-white shadow-lg shadow-orange-950/40">F</div>
+          <Image src="/brand/fynconta-mark.png" alt="" width={44} height={44} className="size-11 rounded-xl object-cover" />
           <div><div className="text-xl font-extrabold tracking-[-.05em] text-zinc-100">fynconta</div><div className="text-[10px] font-semibold uppercase tracking-[.16em] text-zinc-500">Finanzas claras</div></div>
         </div>
         <div className="relative max-w-md py-12">
+          <div className="mb-8 grid size-44 place-items-center overflow-hidden rounded-3xl border border-white/[0.10] bg-[#061a35] p-3 shadow-2xl shadow-black/30"><Image src="/brand/contador-andres-solis.png" alt="Andrés Solís Romero, contador público" width={450} height={450} className="size-full rounded-2xl object-contain" priority /></div>
           <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-orange-500/20 bg-orange-500/10 px-3 py-1.5 text-[10px] font-bold uppercase tracking-[.13em] text-orange-300"><span className="size-1.5 rounded-full bg-orange-400"/>Control financiero, sin fricción</div>
           <h1 className="text-4xl font-semibold leading-[1.12] tracking-[-.05em] text-zinc-100">Tus extractos, <span className="text-orange-400">claros y listos.</span></h1>
           <p className="mt-4 max-w-sm text-sm leading-6 text-zinc-400">Extrae movimientos bancarios, revisa su clasificación y prepara tus asientos contables desde un solo espacio.</p>
@@ -48,7 +50,7 @@ export default function LoginPage() {
       <div className="flex items-center justify-center p-6 sm:p-10 lg:p-11">
         <div className="w-full max-w-[360px]">
           <div className="flex items-center gap-3 lg:hidden">
-            <div className="grid size-10 place-items-center rounded-xl bg-gradient-to-br from-orange-500 to-orange-700 text-base font-extrabold text-white">F</div>
+            <Image src="/brand/fynconta-mark.png" alt="FynConta" width={40} height={40} className="size-10 rounded-xl object-cover" />
             <div><div className="text-lg font-extrabold tracking-[-.05em] text-zinc-100">fynconta</div><div className="text-[9px] font-semibold uppercase tracking-[.16em] text-zinc-500">Finanzas claras</div></div>
           </div>
           <div className="mt-8 lg:mt-0">
