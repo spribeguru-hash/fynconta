@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from datetime import date, datetime
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import psycopg2
 from dotenv import load_dotenv
 from psycopg2.extras import Json, RealDictCursor
 
-from .classification import PUC_BY_CODE, classify_transaction, resolve_third_party
+from .classification import PUC_ACCOUNTS, PUC_BY_CODE, classify_transaction, resolve_third_party
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -54,6 +55,66 @@ def get_user_by_email(email: str):
         cur.execute("SELECT id,email,password_hash FROM fynconta.users WHERE email=%s", (email,))
         row = cur.fetchone()
         return dict(row) if row else None
+
+
+def list_puc_accounts(owner_id: int):
+    accounts = [
+        {**account, "active": True, "custom": False}
+        for account in PUC_ACCOUNTS
+    ]
+    known_codes = {account["code"] for account in accounts}
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """SELECT code,name,COALESCE(category_code,'Personalizada') AS category,active
+               FROM fynconta.chart_accounts WHERE owner_id=%s ORDER BY code""",
+            (owner_id,),
+        )
+        for row in cur.fetchall():
+            account = dict(row)
+            if account["code"] not in known_codes:
+                accounts.append({**account, "custom": True})
+    return sorted(accounts, key=lambda account: account["code"])
+
+
+def list_custom_puc_accounts(owner_id: int):
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """SELECT code,name,COALESCE(category_code,'Personalizada') AS category,active
+               FROM fynconta.chart_accounts WHERE owner_id=%s ORDER BY code""",
+            (owner_id,),
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+
+def save_custom_puc_account(owner_id: int, code: str, name: str, category: str):
+    code, name, category = code.strip(), name.strip(), category.strip()
+    if not re.fullmatch(r"\d{4,16}", code):
+        raise ValueError("El código debe contener entre 4 y 16 dígitos.")
+    if code in PUC_BY_CODE:
+        raise ValueError("Ese código ya está incluido en el catálogo base.")
+    if not 2 <= len(name) <= 160:
+        raise ValueError("El nombre debe tener entre 2 y 160 caracteres.")
+    if not 2 <= len(category) <= 80:
+        raise ValueError("La categoría debe tener entre 2 y 80 caracteres.")
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """INSERT INTO fynconta.chart_accounts(owner_id,code,name,category_code,active)
+               VALUES (%s,%s,%s,%s,true)
+               ON CONFLICT (owner_id,code) DO UPDATE
+               SET name=EXCLUDED.name,category_code=EXCLUDED.category_code,active=true
+               RETURNING code,name,category_code AS category,active""",
+            (owner_id, code, name, category),
+        )
+        return dict(cur.fetchone())
+
+
+def deactivate_custom_puc_account(owner_id: int, code: str):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE fynconta.chart_accounts SET active=false WHERE owner_id=%s AND code=%s AND active=true",
+            (owner_id, code),
+        )
+        return cur.rowcount > 0
 
 
 def save_statement(*, owner_id, bank, filename, pdf_bytes, pages, transactions, summary, header, presentation, verification):
@@ -155,9 +216,17 @@ def get_statement(statement_id: int, owner_id):
 def update_movement_classification(owner_id, statement_id: int, movement_id: int, *, account_code: str,
                                    third_party_name: str | None = None, third_party_id: str | None = None):
     account = PUC_BY_CODE.get(account_code)
-    if not account:
-        raise ValueError("La cuenta PUC no es válida.")
     with connect() as conn, conn.cursor() as cur:
+        if not account:
+            cur.execute(
+                """SELECT code,name,COALESCE(category_code,'Personalizada')
+                   FROM fynconta.chart_accounts WHERE owner_id=%s AND code=%s AND active=true""",
+                (owner_id, account_code),
+            )
+            custom = cur.fetchone()
+            if not custom:
+                raise ValueError("La cuenta PUC no es válida o está inactiva.")
+            account = {"code": custom[0], "name": custom[1], "category": custom[2]}
         cur.execute(
             """UPDATE fynconta.bank_movements bm SET puc_account=%s,puc_name=%s,category=%s,confidence=100,
                       status='clasificado',third_party_name=COALESCE(%s,bm.third_party_name),

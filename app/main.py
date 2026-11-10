@@ -80,6 +80,12 @@ class MovementClassificationPayload(BaseModel):
     account_code: str
 
 
+class PucAccountPayload(BaseModel):
+    code: str
+    name: str
+    category: str
+
+
 class MovementThirdPartyPayload(BaseModel):
     name: str = ""
     identification: str = ""
@@ -263,6 +269,41 @@ def statements(request: Request):
         return {"statements": database.list_statements(request.state.user_id)}
     except (psycopg2.Error, RuntimeError, OSError) as error:
         raise HTTPException(503, "No se pudo consultar PostgreSQL: " + str(error).splitlines()[0][:180]) from error
+
+
+@app.get("/accounts")
+def puc_accounts(request: Request):
+    try:
+        owner_id = request.state.user_id
+        return {
+            "accounts": database.list_puc_accounts(owner_id),
+            "custom_accounts": database.list_custom_puc_accounts(owner_id),
+        }
+    except (psycopg2.Error, RuntimeError, OSError) as error:
+        raise HTTPException(503, "No se pudieron consultar las cuentas PUC.") from error
+
+
+@app.post("/accounts")
+def add_puc_account(payload: PucAccountPayload, request: Request):
+    try:
+        account = database.save_custom_puc_account(
+            request.state.user_id, payload.code, payload.name, payload.category
+        )
+        return {"account": {**account, "custom": True}}
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except (psycopg2.Error, RuntimeError, OSError) as error:
+        raise HTTPException(503, "No se pudo guardar la cuenta PUC.") from error
+
+
+@app.delete("/accounts/{account_code}")
+def remove_puc_account(account_code: str, request: Request):
+    try:
+        if not database.deactivate_custom_puc_account(request.state.user_id, account_code):
+            raise HTTPException(404, "No se encontró una cuenta personalizada activa con ese código.")
+        return {"status": "inactive", "account_code": account_code}
+    except (psycopg2.Error, RuntimeError, OSError) as error:
+        raise HTTPException(503, "No se pudo quitar la cuenta PUC.") from error
 
 
 @app.get("/statements/{statement_id}")

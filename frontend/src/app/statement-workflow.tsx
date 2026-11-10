@@ -1,14 +1,15 @@
 "use client";
 
 import ExcelJS from "exceljs";
-import { FormEvent, useMemo, useState } from "react";
-import { ArrowDownToLine, Check, ChevronDown, CircleAlert, FileSpreadsheet, LoaderCircle, RotateCcw, Search, Sparkles } from "lucide-react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
+import { ArrowDownToLine, Check, ChevronDown, CircleAlert, FileSpreadsheet, LoaderCircle, Plus, RotateCcw, Search, Sparkles, Trash2 } from "lucide-react";
 import { apiError, refreshSavedStatement } from "@/lib/statement-workflow-api";
 import { PUC_ACCOUNTS } from "@/lib/statement-types-data";
 import type { ExtractResult, Movement } from "@/lib/statement-types";
 
 type Props = { result: ExtractResult; onRefresh: (result: ExtractResult) => void };
 type Target = "aliaddo" | "siigo" | "worldoffice" | "helisa" | "universal";
+type PucAccount = { code: string; name: string; category: string; active: boolean; custom: boolean };
 
 const software: Array<{ id: Target; name: string; description: string }> = [
   { id: "aliaddo", name: "ALIADDO", description: "Plantilla de asientos CI / CE" },
@@ -86,13 +87,13 @@ function computeReconciliation(result: ExtractResult): Reconciliation {
 
 type Line = { code: string; name: string; nit: string; thirdParty: string; description: string; debit: number; credit: number };
 type Voucher = { number: number; type: "CI" | "CE"; date: string; description: string; lines: Line[] };
-function buildVouchers(rows: Movement[], result: ExtractResult, bankCode: string) {
+function buildVouchers(rows: Movement[], result: ExtractResult, bankCode: string, accounts: PucAccount[]) {
   const sorted = [...rows].sort((a, b) => (a.date || "").localeCompare(b.date || "") || (a.document || "").localeCompare(b.document || "") || (a.id ?? 0) - (b.id ?? 0));
   const vouchers: Voucher[] = [];
   const excluded: Array<{ description: string; reason: string }> = [];
   let number = 0;
   const bankName = bankNames[result.bank] ?? result.bank;
-  const account = PUC_ACCOUNTS.find((item) => item.code === bankCode);
+  const account = accounts.find((item) => item.code === bankCode);
   const bankAccountName = account?.name ?? `Banco ${bankName}`;
   for (const row of sorted) {
     const debit = cents(row.debit);
@@ -100,7 +101,7 @@ function buildVouchers(rows: Movement[], result: ExtractResult, bankCode: string
     const amount = debit || credit;
     if (amount <= 0) { excluded.push({ description: row.description, reason: "Sin importe." }); continue; }
     const code = row.puc_account ?? "";
-    const counterpart = PUC_ACCOUNTS.find((item) => item.code === code);
+    const counterpart = accounts.find((item) => item.code === code);
     if (!counterpart) { excluded.push({ description: row.description, reason: "Sin cuenta contable asignada." }); continue; }
     number += 1;
     const description = (row.description || "Movimiento bancario").slice(0, 160);
@@ -226,11 +227,19 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   const [customBankCode, setCustomBankCode] = useState("");
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
+  const [accounts, setAccounts] = useState<PucAccount[]>(PUC_ACCOUNTS.map((account) => ({ ...account, active: true, custom: false })));
+  const [customAccounts, setCustomAccounts] = useState<PucAccount[]>([]);
+  const [accountEditorOpen, setAccountEditorOpen] = useState(false);
+  const [accountCode, setAccountCode] = useState("");
+  const [accountName, setAccountName] = useState("");
+  const [accountCategory, setAccountCategory] = useState("");
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [accountError, setAccountError] = useState("");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const statementId = result.persistence?.statement_id ?? result.statement_id;
   const activeBankCode = customBankCode.trim() || bankCode;
-  const plan = useMemo(() => buildVouchers(result.transactions, result, activeBankCode), [result, activeBankCode]);
+  const plan = useMemo(() => buildVouchers(result.transactions, result, activeBankCode, accounts), [result, activeBankCode, accounts]);
   const filtered = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase("es");
     return normalized ? result.transactions.filter((row) => Object.values(row).join(" ").toLocaleLowerCase("es").includes(normalized)) : result.transactions;
@@ -238,6 +247,58 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   const pageSize = 15;
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const shown = filtered.slice((page - 1) * pageSize, page * pageSize);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/accounts", { cache: "no-store" })
+      .then(async (response) => {
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail ?? "No se pudieron cargar las cuentas PUC.");
+        if (active) {
+          setAccounts(data.accounts ?? []);
+          setCustomAccounts(data.custom_accounts ?? []);
+        }
+      })
+      .catch((error) => { if (active) setAccountError(error instanceof Error ? error.message : "No se pudieron cargar las cuentas PUC."); });
+    return () => { active = false; };
+  }, []);
+
+  async function savePucAccount(event?: FormEvent<HTMLFormElement>, existing?: PucAccount) {
+    event?.preventDefault();
+    const code = existing?.code ?? accountCode;
+    const name = existing?.name ?? accountName;
+    const category = existing?.category ?? accountCategory;
+    setAccountBusy(true); setAccountError("");
+    try {
+      const response = await fetch("/api/accounts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, name, category }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail ?? "No se pudo guardar la cuenta PUC.");
+      const account = data.account as PucAccount;
+      setAccounts((current) => [...current.filter((item) => item.code !== account.code), account].sort((a, b) => a.code.localeCompare(b.code)));
+      setCustomAccounts((current) => [...current.filter((item) => item.code !== account.code), account].sort((a, b) => a.code.localeCompare(b.code)));
+      setAccountCode(""); setAccountName(""); setAccountCategory("");
+      setMessage(`La cuenta ${account.code} quedó disponible en el desplegable.`);
+    } catch (error) { setAccountError(error instanceof Error ? error.message : "No se pudo guardar la cuenta PUC."); }
+    finally { setAccountBusy(false); }
+  }
+
+  async function deactivatePucAccount(account: PucAccount) {
+    setAccountBusy(true); setAccountError("");
+    try {
+      const response = await fetch(`/api/accounts/${encodeURIComponent(account.code)}`, { method: "DELETE" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail ?? "No se pudo quitar la cuenta PUC.");
+      const inactive = { ...account, active: false };
+      setAccounts((current) => current.map((item) => item.code === account.code ? inactive : item));
+      setCustomAccounts((current) => current.map((item) => item.code === account.code ? inactive : item));
+      setMessage(`La cuenta ${account.code} se quitó de las opciones nuevas; los movimientos anteriores conservan su cuenta.`);
+    } catch (error) { setAccountError(error instanceof Error ? error.message : "No se pudo quitar la cuenta PUC."); }
+    finally { setAccountBusy(false); }
+  }
 
   async function refresh() {
     if (!statementId) return;
@@ -318,9 +379,21 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
 
     <section className="app-card p-4">
       <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-[13px] font-bold text-foreground">Clasificación y conciliación</h2><p className="mt-1 text-[10px] text-muted">Las cuentas sugeridas se pueden corregir antes de exportar. “Conciliar todo” marca los movimientos como revisados.</p></div><div className="flex flex-wrap gap-2">
+        <button onClick={() => { setAccountEditorOpen((open) => !open); setAccountError(""); }} className="app-button-secondary h-9 px-3 text-[10px]"><Plus size={13}/> Agregar cuenta</button>
         <button onClick={() => void postAction(`/api/statements/${statementId}/reclassify`, "reclassify")} disabled={!statementId || Boolean(busy)} className="app-button-secondary h-9 px-3 text-[10px] disabled:opacity-45"><Sparkles size={13}/> {busy === "reclassify" ? "Clasificando…" : "Reclasificar"}</button>
         <button onClick={() => void postAction(`/api/statements/${statementId}/reconcile-all`, "reconcile")} disabled={!statementId || Boolean(busy)} className="app-button-primary h-9 px-3 text-[10px] disabled:opacity-45"><Check size={13}/> {busy === "reconcile" ? "Procesando…" : "Conciliar todo"}</button>
       </div></div>
+      {accountEditorOpen && <div className="app-card-raised mt-4 p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="text-[12px] font-bold text-foreground">Cuentas personalizadas</h3><p className="mt-1 text-[10px] text-muted">La cuenta se guarda en tu usuario y queda lista para clasificar movimientos.</p></div></div>
+        <form onSubmit={(event) => void savePucAccount(event)} className="mt-3 grid gap-2 sm:grid-cols-[150px_minmax(180px,1fr)_minmax(150px,.8fr)_auto] sm:items-end">
+          <label><span className="mb-1 block text-[9px] font-bold uppercase tracking-wide text-dim">Código PUC</span><input required inputMode="numeric" pattern="[0-9]{4,16}" maxLength={16} value={accountCode} onChange={(event) => setAccountCode(event.target.value.replace(/\D/g, ""))} placeholder="Ej. 514005" className="app-field h-9 px-3 text-[11px]" /></label>
+          <label><span className="mb-1 block text-[9px] font-bold uppercase tracking-wide text-dim">Nombre de la cuenta</span><input required minLength={2} maxLength={160} value={accountName} onChange={(event) => setAccountName(event.target.value)} placeholder="Ej. Mantenimiento y reparaciones" className="app-field h-9 px-3 text-[11px]" /></label>
+          <label><span className="mb-1 block text-[9px] font-bold uppercase tracking-wide text-dim">Categoría</span><input required minLength={2} maxLength={80} value={accountCategory} onChange={(event) => setAccountCategory(event.target.value)} placeholder="Ej. Mantenimiento" className="app-field h-9 px-3 text-[11px]" /></label>
+          <button type="submit" disabled={accountBusy} className="app-button-primary h-9 px-3 text-[10px] disabled:opacity-50">{accountBusy ? "Guardando…" : "Guardar cuenta"}</button>
+        </form>
+        {accountError && <div role="alert" className="mt-3 rounded-lg border border-negative/20 bg-negative/10 px-3 py-2 text-[10px] text-negative">{accountError}</div>}
+        {customAccounts.length > 0 && <div className="mt-4 border-t border-white/[0.06] pt-3"><p className="mb-2 text-[9px] font-bold uppercase tracking-wide text-dim">Cuentas agregadas por ti</p><div className="space-y-1.5">{customAccounts.map((account) => <div key={account.code} className="flex flex-wrap items-center gap-2 rounded-lg bg-surface px-3 py-2"><span className="text-[10px] font-bold tabular-nums text-accent">{account.code}</span><span className="min-w-0 flex-1 text-[10px] text-foreground">{account.name}</span><span className="text-[9px] text-muted">{account.category}</span><button type="button" disabled={accountBusy} onClick={() => account.active ? void deactivatePucAccount(account) : void savePucAccount(undefined, account)} className="app-button-secondary h-7 min-h-7 px-2 text-[9px] disabled:opacity-50">{account.active ? <><Trash2 size={11}/> Quitar</> : "Restaurar"}</button></div>)}</div></div>}
+      </div>}
       <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(180px,1fr)_minmax(180px,1fr)_auto] sm:items-end">
         <label><span className="mb-1 block text-[9px] font-bold uppercase tracking-wide text-dim">Formato de Excel</span><span className="relative block"><select value={target} onChange={(event) => setTarget(event.target.value as Target)} className="h-9 w-full appearance-none rounded-lg border border-white/[0.10] bg-surface px-3 pr-8 text-[10px] font-semibold text-foreground">{software.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.description}</option>)}</select><ChevronDown size={13} className="pointer-events-none absolute right-3 top-3 text-dim"/></span></label>
         <label><span className="mb-1 block text-[9px] font-bold uppercase tracking-wide text-dim">Cuenta PUC bancaria</span><input value={customBankCode || bankCode} onChange={(event) => setCustomBankCode(event.target.value)} list="bank-puc-options" className="h-9 w-full rounded-lg border border-white/[0.10] px-3 text-[10px] font-semibold text-foreground"/><datalist id="bank-puc-options">{bankAccountOptions.map(([code, label]) => <option key={code} value={code}>{label}</option>)}</datalist></label>
@@ -335,7 +408,7 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-raised px-4 py-3"><div><h2 className="text-[13px] font-bold text-foreground">Movimientos clasificados</h2><p className="mt-1 text-[10px] text-muted">{result.transactions.filter((row) => row.status === "conciliado").length} de {result.transactions.length} conciliados · cambia la cuenta PUC y el tercero antes de exportar.</p></div><div className="flex flex-wrap gap-2"><label className="relative"><Search size={13} className="absolute left-2.5 top-2.5 text-dim"/><input value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} placeholder="Buscar movimiento" className="h-8 w-48 rounded-lg border border-white/[0.08] bg-surface pl-8 pr-2 text-[9px] outline-none focus:border-[#8ebca3]"/></label><button onClick={() => exportRawCsv(result)} className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.10] px-2.5 text-[9px] font-semibold text-muted"><ArrowDownToLine size={12}/>CSV</button><button onClick={() => void exportRawXlsx(result)} className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.10] px-2.5 text-[9px] font-semibold text-muted"><FileSpreadsheet size={12}/>Excel detallado</button></div></div>
       <div className="overflow-x-auto"><table className="app-table min-w-[1180px]"><thead><tr className="bg-raised text-[9px] font-bold uppercase tracking-wide text-dim"><th className="px-3 py-2">Fecha / descripción</th><th className="px-3 py-2 text-right">Débito</th><th className="px-3 py-2 text-right">Crédito</th><th className="px-3 py-2">Cuenta PUC</th><th className="px-3 py-2">Tercero</th><th className="px-3 py-2">Estado</th><th className="px-3 py-2">Acción</th></tr></thead><tbody className="divide-y divide-white/[0.05]">
         {shown.map((row, index) => <tr key={row.id ?? `${row.date}-${row.description}-${index}`} className="align-top even:bg-raised"><td className="max-w-[330px] px-3 py-2.5"><div className="text-[9px] text-dim">{row.date}</div><div className="mt-0.5 truncate text-[10px] font-semibold text-foreground" title={row.description}>{row.description}</div><div className="text-[8px] text-dim">{row.category} · confianza {row.confidence ?? 0}%{row.document ? ` · Ref. ${row.document}` : ""}</div></td><td className="px-3 py-2.5 text-right text-[10px] tabular-nums text-negative">{row.debit ? money(Math.abs(row.debit)) : "—"}</td><td className="px-3 py-2.5 text-right text-[10px] tabular-nums text-positive">{row.credit ? money(Math.abs(row.credit)) : "—"}</td>
-          <td className="px-3 py-2"><select disabled={!statementId || !row.id || Boolean(busy)} value={row.puc_account ?? ""} onChange={(event) => void updatePuc(row, event.target.value)} className="h-8 max-w-[240px] rounded-md border border-white/[0.10] bg-surface px-2 text-[9px]"><option value="">Por clasificar</option>{PUC_ACCOUNTS.map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}</option>)}</select>{row.notes && <div className="mt-1 max-w-[230px] text-[8px] text-warning">{row.notes}</div>}</td>
+          <td className="px-3 py-2"><select disabled={!statementId || !row.id || Boolean(busy)} value={row.puc_account ?? ""} onChange={(event) => void updatePuc(row, event.target.value)} className="h-8 max-w-[240px] rounded-md border border-white/[0.10] bg-surface px-2 text-[9px]"><option value="">Por clasificar</option>{accounts.map((account) => <option key={account.code} value={account.code} disabled={account.custom && !account.active}>{account.code} · {account.name}{account.custom && !account.active ? " · Inactiva" : ""}</option>)}</select>{row.notes && <div className="mt-1 max-w-[230px] text-[8px] text-warning">{row.notes}</div>}</td>
           <td className="min-w-[220px] px-3 py-2"><details><summary className="max-w-[210px] cursor-pointer truncate text-[9px] text-muted">{row.third_party_name || row.third_party_id || "Editar tercero"}</summary><form onSubmit={(event) => void saveThirdParty(event, row)} className="mt-1 space-y-1"><input name="name" defaultValue={row.third_party_name ?? ""} placeholder="Nombre / razón social" className="h-7 w-full rounded border border-white/[0.10] px-2 text-[9px]"/><input name="identification" defaultValue={row.third_party_id ?? ""} placeholder="NIT / identificación" className="h-7 w-full rounded border border-white/[0.10] px-2 text-[9px]"/><button disabled={!statementId || !row.id || Boolean(busy)} className="app-button-primary min-h-7 rounded-lg px-2 text-[8px]">Guardar tercero</button></form></details></td>
           <td className="px-3 py-2"><span className={`rounded-full px-2 py-1 text-[8px] font-bold ${row.status === "conciliado" ? "bg-accent/10 text-accent" : row.status === "clasificado" ? "bg-info/10 text-info" : "bg-warning/10 text-warning"}`}>{row.status === "conciliado" ? "Conciliado" : row.status === "clasificado" ? "Clasificado" : "Pendiente"}</span></td>
           <td className="px-3 py-2"><button onClick={() => void setStatus(row)} disabled={!statementId || !row.id || Boolean(busy)} className="app-button-secondary h-7 min-h-7 px-2 text-[8px] disabled:opacity-45">{busy === `status-${row.id}` ? <LoaderCircle size={11} className="animate-spin"/> : row.status === "conciliado" ? <RotateCcw size={11}/> : <Check size={11}/>} {row.status === "conciliado" ? "Reabrir" : "Conciliar"}</button></td>
