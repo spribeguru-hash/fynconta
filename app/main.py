@@ -95,6 +95,15 @@ class MovementStatusPayload(BaseModel):
     status: str
 
 
+class BulkAccountChangePayload(BaseModel):
+    source_account: str
+    target_account: str
+    target_name: str = ""
+    target_category: str = ""
+    third_party_name: str = ""
+    third_party_id: str = ""
+
+
 @app.post("/auth/register")
 def register(payload: AuthPayload):
     email = payload.email.strip().lower()
@@ -375,6 +384,48 @@ def reconcile_all_statement_movements(statement_id: int, request: Request):
     if result is None:
         raise HTTPException(404, "Extracto no encontrado")
     return result
+
+
+@app.post("/statements/{statement_id}/bulk-account-change")
+def bulk_account_change(statement_id: int, payload: BulkAccountChangePayload, request: Request):
+    try:
+        result = database.bulk_change_account(
+            request.state.user_id,
+            statement_id,
+            source_account=payload.source_account,
+            target_account=payload.target_account,
+            target_name=payload.target_name,
+            target_category=payload.target_category,
+            third_party_name=payload.third_party_name,
+            third_party_id=payload.third_party_id,
+        )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except (psycopg2.Error, RuntimeError, OSError) as error:
+        raise HTTPException(503, "No se pudieron actualizar los movimientos.") from error
+    if result is None:
+        raise HTTPException(404, "Extracto no encontrado")
+    return result
+
+
+@app.get("/statements/{statement_id}/account-summary")
+def account_summary(statement_id: int, request: Request):
+    try:
+        result = database.get_account_summary(request.state.user_id, statement_id)
+    except (psycopg2.Error, RuntimeError, OSError) as error:
+        raise HTTPException(503, "No se pudieron consultar las cuentas del extracto.") from error
+    if result is None:
+        raise HTTPException(404, "Extracto no encontrado")
+    return result
+
+
+@app.get("/third-parties/search")
+def search_third_parties(request: Request, q: str = ""):
+    try:
+        results = database.search_third_parties(request.state.user_id, q.strip())
+        return {"results": results}
+    except (psycopg2.Error, RuntimeError, OSError) as error:
+        raise HTTPException(503, "No se pudieron buscar terceros.") from error
 
 
 @app.post("/statements/{statement_id}/reclassify")

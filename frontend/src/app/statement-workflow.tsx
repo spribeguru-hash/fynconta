@@ -2,7 +2,7 @@
 
 import ExcelJS from "exceljs";
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import { ArrowDownToLine, Check, ChevronDown, CircleAlert, FileSpreadsheet, LoaderCircle, Plus, RotateCcw, Search, Sparkles, Trash2 } from "lucide-react";
+import { ArrowDownToLine, ArrowRightLeft, Check, ChevronDown, CircleAlert, FileSpreadsheet, Filter, LoaderCircle, Plus, RotateCcw, Search, Sparkles, Trash2, UserCheck, Users } from "lucide-react";
 import { apiError, refreshSavedStatement } from "@/lib/statement-workflow-api";
 import { PUC_ACCOUNTS } from "@/lib/statement-types-data";
 import type { ExtractResult, Movement } from "@/lib/statement-types";
@@ -100,13 +100,14 @@ function buildVouchers(rows: Movement[], result: ExtractResult, bankCode: string
     const credit = cents(row.credit);
     const amount = debit || credit;
     if (amount <= 0) { excluded.push({ description: row.description, reason: "Sin importe." }); continue; }
-    const code = row.puc_account ?? "";
+    const code = (row.puc_account ?? "").trim();
+    if (!code) { excluded.push({ description: row.description, reason: "Sin cuenta contable asignada." }); continue; }
     const counterpart = accounts.find((item) => item.code === code);
-    if (!counterpart) { excluded.push({ description: row.description, reason: "Sin cuenta contable asignada." }); continue; }
+    const counterpartName = row.puc_name || counterpart?.name || `Cuenta ${code}`;
     number += 1;
     const description = (row.description || "Movimiento bancario").slice(0, 160);
     const bankLine = { code: bankCode, name: bankAccountName, nit: bankNits[result.bank] ?? "", thirdParty: bankName, description };
-    const counterpartLine = { code, name: row.puc_name || counterpart.name, nit: row.third_party_id || "", thirdParty: row.third_party_name || "", description };
+    const counterpartLine = { code, name: counterpartName, nit: row.third_party_id || "", thirdParty: row.third_party_name || "", description };
     vouchers.push({
       number, type: debit > 0 ? "CE" : "CI", date: row.date, description,
       lines: debit > 0
@@ -239,11 +240,59 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   const [page, setPage] = useState(1);
   const statementId = result.persistence?.statement_id ?? result.statement_id;
   const activeBankCode = customBankCode.trim() || bankCode;
+
+  // Estados para el cambio masivo de cuentas y búsqueda de terceros
+  const [sourceAccountFilter, setSourceAccountFilter] = useState("");
+  const [targetAccount, setTargetAccount] = useState("");
+  const [targetAccountName, setTargetAccountName] = useState("");
+  const [partySearch, setPartySearch] = useState("");
+  const [partyResults, setPartyResults] = useState<Array<{ identification_number: string; legal_name: string; identification_type?: string }>>([]);
+  const [selectedPartyName, setSelectedPartyName] = useState("");
+  const [selectedPartyId, setSelectedPartyId] = useState("");
+  const [partyDropdownOpen, setPartyDropdownOpen] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkError, setBulkError] = useState("");
+  const [bulkSuccess, setBulkSuccess] = useState("");
+  const [filterTableByAccount, setFilterTableByAccount] = useState(false);
+
+  // Cuentas presentes en el extracto actual con su conteo de movimientos
+  const accountsInStatement = useMemo(() => {
+    const counts = new Map<string, { code: string; name: string; count: number }>();
+    for (const row of result.transactions) {
+      const code = (row.puc_account || "").trim();
+      if (code) {
+        const item = counts.get(code);
+        if (item) {
+          item.count += 1;
+        } else {
+          counts.set(code, {
+            code,
+            name: row.puc_name || accounts.find((a) => a.code === code)?.name || "Sin nombre",
+            count: 1,
+          });
+        }
+      }
+    }
+    return Array.from(counts.values()).sort((a, b) => b.count - a.count);
+  }, [result.transactions, accounts]);
+
+  // Movimientos que coinciden con la cuenta de origen a filtrar
+  const matchingMovementsCount = useMemo(() => {
+    const src = sourceAccountFilter.trim();
+    if (!src) return 0;
+    return result.transactions.filter((row) => (row.puc_account || "").trim() === src).length;
+  }, [result.transactions, sourceAccountFilter]);
+
   const plan = useMemo(() => buildVouchers(result.transactions, result, activeBankCode, accounts), [result, activeBankCode, accounts]);
+
   const filtered = useMemo(() => {
+    let list = result.transactions;
+    if (filterTableByAccount && sourceAccountFilter.trim()) {
+      list = list.filter((row) => (row.puc_account || "").trim() === sourceAccountFilter.trim());
+    }
     const normalized = query.trim().toLocaleLowerCase("es");
-    return normalized ? result.transactions.filter((row) => Object.values(row).join(" ").toLocaleLowerCase("es").includes(normalized)) : result.transactions;
-  }, [result.transactions, query]);
+    return normalized ? list.filter((row) => Object.values(row).join(" ").toLocaleLowerCase("es").includes(normalized)) : list;
+  }, [result.transactions, query, filterTableByAccount, sourceAccountFilter]);
   const pageSize = 15;
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const shown = filtered.slice((page - 1) * pageSize, page * pageSize);
@@ -354,6 +403,114 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
     finally { setBusy(""); }
   }
 
+  async function handlePartySearch(queryText: string) {
+    setPartySearch(queryText);
+    setSelectedPartyId(queryText);
+    if (queryText.trim().length >= 2) {
+      try {
+        const res = await fetch(`/api/third-parties?q=${encodeURIComponent(queryText.trim())}`);
+        if (res.ok) {
+          const data = await res.json();
+          setPartyResults(data.results || []);
+          setPartyDropdownOpen(true);
+        }
+      } catch {
+        const fallback = result.transactions
+          .filter((tx) => (tx.third_party_id && tx.third_party_id.includes(queryText)) || (tx.third_party_name && tx.third_party_name.toLowerCase().includes(queryText.toLowerCase())))
+          .map((tx) => ({ identification_number: tx.third_party_id || "", legal_name: tx.third_party_name || "", identification_type: "NIT" }));
+        setPartyResults(fallback);
+        setPartyDropdownOpen(true);
+      }
+    } else {
+      setPartyResults([]);
+      setPartyDropdownOpen(false);
+    }
+  }
+
+  function selectParty(party: { identification_number: string; legal_name: string }) {
+    setSelectedPartyId(party.identification_number);
+    setSelectedPartyName(party.legal_name);
+    setPartySearch(`${party.legal_name} (${party.identification_number})`);
+    setPartyDropdownOpen(false);
+  }
+
+  async function executeBulkChange() {
+    const src = sourceAccountFilter.trim();
+    const dst = targetAccount.trim();
+    if (!src) {
+      setBulkError("Por favor selecciona o ingresa la cuenta a filtrar (ejemplo: 530515).");
+      return;
+    }
+    if (!dst) {
+      setBulkError("Por favor ingresa la cuenta contable correcta (ejemplo: 530550).");
+      return;
+    }
+    setBulkBusy(true);
+    setBulkError("");
+    setBulkSuccess("");
+
+    try {
+      let updatedCount = 0;
+      if (statementId) {
+        const response = await fetch(`/api/statements/${statementId}/bulk-account-change`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source_account: src,
+            target_account: dst,
+            target_name: targetAccountName.trim(),
+            third_party_name: selectedPartyName.trim(),
+            third_party_id: selectedPartyId.trim(),
+          }),
+        });
+        if (!response.ok) {
+          throw new Error(await apiError(response));
+        }
+        const data = await response.json();
+        updatedCount = data.updated ?? 0;
+        await refresh();
+      } else {
+        const targetObj = accounts.find((a) => a.code === dst);
+        const newTransactions = result.transactions.map((tx) => {
+          if ((tx.puc_account || "").trim() === src) {
+            updatedCount += 1;
+            return {
+              ...tx,
+              puc_account: dst,
+              puc_name: targetAccountName.trim() || targetObj?.name || tx.puc_name || `Cuenta ${dst}`,
+              category: targetObj?.category || tx.category || "Personalizada",
+              third_party_name: selectedPartyName.trim() || tx.third_party_name,
+              third_party_id: selectedPartyId.trim() || tx.third_party_id,
+              status: "clasificado" as const,
+            };
+          }
+          return tx;
+        });
+        onRefresh({ ...result, transactions: newTransactions });
+      }
+
+      if (!accounts.some((a) => a.code === dst)) {
+        setAccounts((prev) => [
+          ...prev,
+          {
+            code: dst,
+            name: targetAccountName.trim() || `Cuenta ${dst}`,
+            category: "Personalizada",
+            active: true,
+            custom: true,
+          },
+        ].sort((a, b) => a.code.localeCompare(b.code)));
+      }
+
+      setBulkSuccess(`¡Cambios realizados con éxito! Se actualizaron ${updatedCount} movimiento(s) de la cuenta ${src} a la cuenta ${dst}.`);
+      setMessage(`Se actualizaron ${updatedCount} movimiento(s) a la cuenta ${dst}.`);
+    } catch (err) {
+      setBulkError(err instanceof Error ? err.message : "Error al realizar los cambios.");
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
   async function exportExcel() {
     setBusy("export"); setMessage("");
     try {
@@ -402,6 +559,205 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
       <div className="mt-2 flex flex-wrap gap-3 text-[9px] text-muted"><span>{plan.vouchers.length} comprobantes listos</span><span>{plan.excluded.length} movimientos excluidos (sin cuenta PUC o valor)</span><span>Débitos y créditos por comprobante balanceados: sí</span></div>
       {plan.excluded.length > 0 && <details className="mt-2 rounded-lg border border-warning/20 bg-warning/10 px-3 py-2 text-[9px] text-warning"><summary className="cursor-pointer font-semibold">Ver movimientos que no se exportarán</summary><div className="mt-2 max-h-28 overflow-auto">{plan.excluded.slice(0, 100).map((item, index) => <div key={`${item.description}-${index}`} className="flex justify-between gap-3 border-t border-warning/20 py-1"><span className="truncate">{item.description || "Sin descripción"}</span><span className="shrink-0">{item.reason}</span></div>)}{plan.excluded.length > 100 && <p>…y {plan.excluded.length - 100} más.</p>}</div></details>}
       {message && <div className="mt-2 flex items-center gap-2 rounded-lg bg-raised px-3 py-2 text-[10px] text-muted"><CircleAlert size={13}/>{message}</div>}
+    </section>
+
+    {/* Sección de cambio de cuentas contables y búsqueda de terceros para exportación */}
+    <section className="app-card border-accent/30 bg-raised/40 p-4 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+        <div className="flex items-center gap-2">
+          <div className="grid size-7 place-items-center rounded-lg bg-accent/20 text-accent">
+            <ArrowRightLeft size={15} />
+          </div>
+          <div>
+            <h2 className="text-[13px] font-bold text-foreground">Reemplazo de cuentas y asignación de tercero</h2>
+            <p className="text-[10px] text-muted">Filtra una cuenta contable a modificar, asigna la cuenta correcta y asocia el tercero con su NIT o cédula para el Excel.</p>
+          </div>
+        </div>
+        {matchingMovementsCount > 0 && (
+          <span className="rounded-full bg-accent/15 px-2.5 py-1 text-[10px] font-bold text-accent">
+            {matchingMovementsCount} movimiento{matchingMovementsCount === 1 ? "" : "s"} para modificar
+          </span>
+        )}
+      </div>
+
+      <div className="mt-4 grid gap-3.5 lg:grid-cols-3">
+        {/* 1. Filtrar por cuentas a cambiar */}
+        <div className="space-y-1.5">
+          <label className="block text-[10px] font-bold uppercase tracking-wide text-dim">
+            1. Cuenta a filtrar (Origen)
+          </label>
+          <div className="relative">
+            <input
+              value={sourceAccountFilter}
+              onChange={(e) => {
+                setSourceAccountFilter(e.target.value.trim());
+                setBulkSuccess("");
+                setBulkError("");
+              }}
+              placeholder="Ej. 530515"
+              list="source-accounts-list"
+              className="app-field h-9 w-full px-3 text-[11px] font-semibold text-foreground focus:border-accent"
+            />
+            <datalist id="source-accounts-list">
+              {accountsInStatement.map((acc) => (
+                <option key={acc.code} value={acc.code}>
+                  {acc.code} · {acc.name} ({acc.count} movimientos)
+                </option>
+              ))}
+            </datalist>
+          </div>
+          <div className="flex items-center justify-between pt-1">
+            <span className="text-[9px] text-dim">
+              {matchingMovementsCount > 0 ? `${matchingMovementsCount} coincidencia(s)` : "Escribe o elige del extracto"}
+            </span>
+            {sourceAccountFilter && (
+              <button
+                type="button"
+                onClick={() => setFilterTableByAccount((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-semibold transition ${
+                  filterTableByAccount
+                    ? "bg-accent/20 text-accent"
+                    : "bg-surface text-muted hover:text-foreground"
+                }`}
+              >
+                <Filter size={10} />
+                {filterTableByAccount ? "Filtro activo en tabla" : "Filtrar tabla"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 2. En un espacio colocar la cuenta contable correcta */}
+        <div className="space-y-1.5">
+          <label className="block text-[10px] font-bold uppercase tracking-wide text-dim">
+            2. Cuenta contable correcta (Destino)
+          </label>
+          <div className="relative">
+            <input
+              value={targetAccount}
+              onChange={(e) => {
+                const val = e.target.value.trim();
+                setTargetAccount(val);
+                const found = accounts.find((a) => a.code === val);
+                if (found) {
+                  setTargetAccountName(found.name);
+                }
+              }}
+              placeholder="Ej. 530550"
+              list="all-puc-list"
+              className="app-field h-9 w-full px-3 text-[11px] font-semibold text-foreground focus:border-accent"
+            />
+            <datalist id="all-puc-list">
+              {accounts.map((acc) => (
+                <option key={acc.code} value={acc.code}>
+                  {acc.code} · {acc.name}
+                </option>
+              ))}
+            </datalist>
+          </div>
+          <input
+            value={targetAccountName}
+            onChange={(e) => setTargetAccountName(e.target.value)}
+            placeholder="Nombre de la cuenta destino (opcional)"
+            className="app-field h-7 w-full px-2 text-[10px] text-muted placeholder:text-dim"
+          />
+        </div>
+
+        {/* 4. Realizar la búsqueda del tercero con el respectivo nit o cédula */}
+        <div className="space-y-1.5">
+          <label className="block text-[10px] font-bold uppercase tracking-wide text-dim">
+            3. Búsqueda de tercero (NIT o Cédula)
+          </label>
+          <div className="relative">
+            <div className="relative">
+              <Search size={13} className="absolute left-2.5 top-2.5 text-dim" />
+              <input
+                value={partySearch}
+                onChange={(e) => void handlePartySearch(e.target.value)}
+                onFocus={() => {
+                  if (partyResults.length > 0) setPartyDropdownOpen(true);
+                }}
+                placeholder="Buscar por NIT, Cédula o Razón Social..."
+                className="app-field h-9 w-full pl-8 pr-3 text-[11px] focus:border-accent"
+              />
+            </div>
+            {partyDropdownOpen && partyResults.length > 0 && (
+              <div className="absolute z-20 mt-1 max-h-48 w-full overflow-auto rounded-lg border border-white/[0.12] bg-[#141b18] p-1 shadow-2xl backdrop-blur-md">
+                {partyResults.map((p, idx) => (
+                  <button
+                    key={`${p.identification_number}-${idx}`}
+                    type="button"
+                    onClick={() => selectParty(p)}
+                    className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[10px] hover:bg-white/[0.08]"
+                  >
+                    <span className="truncate font-semibold text-foreground">{p.legal_name}</span>
+                    <span className="shrink-0 font-mono text-[9px] font-bold text-accent">
+                      {p.identification_number}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <input
+              value={selectedPartyId}
+              onChange={(e) => setSelectedPartyId(e.target.value)}
+              placeholder="NIT / Cédula"
+              className="app-field h-7 px-2 text-[10px] font-mono text-accent"
+            />
+            <input
+              value={selectedPartyName}
+              onChange={(e) => setSelectedPartyName(e.target.value)}
+              placeholder="Razón Social / Nombre"
+              className="app-field h-7 px-2 text-[10px] text-foreground"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Colocar el botón que diga realizar cambios */}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
+        <div className="text-[10px] text-muted">
+          {sourceAccountFilter && targetAccount ? (
+            <span>
+              Se cambiará la cuenta <strong className="text-foreground">{sourceAccountFilter}</strong> por{" "}
+              <strong className="text-accent">{targetAccount}</strong>
+              {selectedPartyId ? ` con tercero NIT ${selectedPartyId}` : ""}
+            </span>
+          ) : (
+            <span>Ingresa la cuenta a filtrar y la cuenta destino para habilitar la actualización.</span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => void executeBulkChange()}
+          disabled={bulkBusy || !sourceAccountFilter.trim() || !targetAccount.trim()}
+          className="app-button-primary h-9 px-4 text-[11px] font-bold shadow-md disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          {bulkBusy ? (
+            <>
+              <LoaderCircle size={14} className="animate-spin" /> Procesando…
+            </>
+          ) : (
+            <>
+              <Check size={14} /> Realizar cambios
+            </>
+          )}
+        </button>
+      </div>
+
+      {bulkError && (
+        <div className="mt-3 flex items-center gap-2 rounded-lg border border-negative/20 bg-negative/10 px-3 py-2 text-[10px] font-medium text-negative">
+          <CircleAlert size={13} /> {bulkError}
+        </div>
+      )}
+
+      {bulkSuccess && (
+        <div className="mt-3 flex items-center gap-2 rounded-lg border border-positive/20 bg-positive/10 px-3 py-2 text-[10px] font-medium text-positive">
+          <Check size={13} /> {bulkSuccess}
+        </div>
+      )}
     </section>
 
     <section id="movimientos" className="overflow-hidden app-card">

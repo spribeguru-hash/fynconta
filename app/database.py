@@ -319,3 +319,140 @@ def reclassify_statement(owner_id, statement_id: int):
             )
         _refresh_statement_status(cur, statement_id)
         return {"updated": len(rows)}
+
+
+def bulk_change_account(owner_id, statement_id: int, *, source_account: str, target_account: str,
+                        target_name: str = "", target_category: str = "",
+                        third_party_name: str = "", third_party_id: str = ""):
+    """Change all movements with source_account to target_account, optionally updating the third party."""
+    source_account = source_account.strip()
+    target_account = target_account.strip()
+    if not source_account:
+        raise ValueError("Debes indicar la cuenta de origen a filtrar.")
+    if not target_account:
+        raise ValueError("Debes indicar la cuenta contable de destino.")
+    target = PUC_BY_CODE.get(target_account)
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        if not target:
+            cur.execute(
+                """SELECT code,name,COALESCE(category_code,'Personalizada') AS category
+                   FROM fynconta.chart_accounts WHERE owner_id=%s AND code=%s AND active=true""",
+                (owner_id, target_account),
+            )
+            custom = cur.fetchone()
+            if custom:
+                target = dict(custom)
+            else:
+                account_name = target_name.strip() or f"Cuenta {target_account}"
+                category_name = target_category.strip() or "Personalizada"
+                cur.execute(
+                    """INSERT INTO fynconta.chart_accounts(owner_id,code,name,category_code,active)
+                       VALUES (%s,%s,%s,%s,true)
+                       ON CONFLICT (owner_id,code) DO UPDATE
+                       SET name=EXCLUDED.name,category_code=EXCLUDED.category_code,active=true
+                       RETURNING code,name,category_code AS category""",
+                    (owner_id, target_account, account_name, category_name),
+                )
+                target = dict(cur.fetchone())
+
+        # Verify the statement belongs to the user
+        cur.execute("SELECT id FROM fynconta.bank_statements WHERE owner_id=%s AND id=%s", (owner_id, statement_id))
+        if not cur.fetchone():
+            return None
+
+        # Build update query
+        params = [
+            target_account, target["name"], target.get("category", "Personalizada"),
+        ]
+        tp_name_clause = "bm.third_party_name"
+        tp_id_clause = "bm.third_party_id"
+        if third_party_name.strip():
+            tp_name_clause = "%s"
+            params.append(third_party_name.strip()[:220])
+        if third_party_id.strip():
+            tp_id_clause = "%s"
+            params.append(third_party_id.strip()[:30])
+        params.extend([statement_id, source_account])
+        cur.execute(
+            f"""UPDATE fynconta.bank_movements bm
+                SET puc_account=%s, puc_name=%s, category=%s, confidence=100,
+                    status='clasificado', notes='',
+                    third_party_name={tp_name_clause},
+                    third_party_id={tp_id_clause}
+                WHERE bm.statement_id=%s AND bm.puc_account=%s""",
+            params,
+        )
+        updated = cur.rowcount
+        _refresh_statement_status(cur, statement_id)
+    return {
+        "updated": updated,
+        "source_account": source_account,
+        "target_account": target_account,
+        "target_name": target["name"],
+    }
+
+
+def search_third_parties(owner_id, query: str):
+    """Search third parties by NIT/cédula or name across third_parties table, merchants list, and movements."""
+    query = (query or "").strip().lower()
+    if not query or len(query) < 2:
+        return []
+
+    results = []
+    seen = set()
+
+    # 1. Search in static MERCHANTS
+    from .classification import MERCHANTS, BANK_NITS
+    for keywords, nit, name in MERCHANTS:
+        if query in nit.lower() or query in name.lower() or any(query in kw.lower() for kw in keywords):
+            key = (nit, name)
+            if key not in seen:
+                seen.add(key)
+                results.append({"identification_number": nit, "legal_name": name, "identification_type": "NIT", "role": "supplier"})
+
+    for bname, bnit in BANK_NITS.items():
+        if query in bnit.lower() or query in bname.lower():
+            key = (bnit, bname.title())
+            if key not in seen:
+                seen.add(key)
+                results.append({"identification_number": bnit, "legal_name": bname.title(), "identification_type": "NIT", "role": "bank"})
+
+    # 2. Search in third_parties table and previous movements
+    with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """SELECT identification_type, identification_number, legal_name, role
+               FROM fynconta.third_parties
+               WHERE owner_id=%s AND active=true
+                 AND (identification_number ILIKE %s OR legal_name ILIKE %s)
+               ORDER BY legal_name LIMIT 20""",
+            (owner_id, f"%{query}%", f"%{query}%"),
+        )
+        for row in cur.fetchall():
+            key = (row["identification_number"], row["legal_name"])
+            if key not in seen:
+                seen.add(key)
+                results.append(dict(row))
+
+        # 3. Search in movements table for already used third parties
+        cur.execute(
+            """SELECT DISTINCT third_party_id AS identification_number, third_party_name AS legal_name
+               FROM fynconta.bank_movements bm
+               JOIN fynconta.bank_statements bs ON bs.id = bm.statement_id
+               WHERE bs.owner_id = %s
+                 AND (third_party_id ILIKE %s OR third_party_name ILIKE %s)
+                 AND third_party_id != '' AND third_party_name != ''
+               LIMIT 20""",
+            (owner_id, f"%{query}%", f"%{query}%"),
+        )
+        for row in cur.fetchall():
+            key = (row["identification_number"], row["legal_name"])
+            if key not in seen:
+                seen.add(key)
+                results.append({
+                    "identification_number": row["identification_number"],
+                    "legal_name": row["legal_name"],
+                    "identification_type": "CC/NIT",
+                    "role": "other",
+                })
+
+    return results[:25]
