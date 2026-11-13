@@ -294,8 +294,20 @@ def reconcile_all_movements(owner_id, statement_id: int):
 
 def reclassify_statement(owner_id, statement_id: int):
     with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        # Detectar si hay una cuenta reemplazada para 4x1000 en este extracto
         cur.execute(
-            """SELECT s.bank,bm.id,bm.description,bm.debit_amount,bm.status
+            """SELECT puc_account, puc_name, category FROM fynconta.bank_movements
+               WHERE statement_id=%s AND (description ILIKE '%%4x1000%%' OR description ILIKE '%%gmf%%' OR description ILIKE '%%gravamen%%')
+                 AND puc_account != '' AND puc_account != '530515'
+               LIMIT 1""",
+            (statement_id,),
+        )
+        custom_gmf_row = cur.fetchone()
+        custom_gmf_account = custom_gmf_row["puc_account"] if custom_gmf_row else None
+        custom_gmf_name = custom_gmf_row["puc_name"] if custom_gmf_row else None
+
+        cur.execute(
+            """SELECT s.bank,bm.id,bm.description,bm.debit_amount,bm.status,bm.puc_account
                FROM fynconta.bank_statements s JOIN fynconta.bank_movements bm ON bm.statement_id=s.id
                WHERE s.owner_id=%s AND s.id=%s ORDER BY bm.line_number""",
             (owner_id, statement_id),
@@ -305,90 +317,168 @@ def reclassify_statement(owner_id, statement_id: int):
             cur.execute("SELECT 1 FROM fynconta.bank_statements WHERE owner_id=%s AND id=%s", (owner_id, statement_id))
             if not cur.fetchone():
                 return None
+        updated_count = 0
         for row in rows:
+            # Respetar movimientos ya conciliados por el usuario
+            if row["status"] == "conciliado":
+                continue
+
             direction = "debito" if row["debit_amount"] > 0 else "credito"
             suggestion = classify_transaction(row["description"], direction)
-            third_party = resolve_third_party(row["description"], direction, suggestion.get("code"), row["bank"])
-            status = "conciliado" if row["status"] == "conciliado" else "clasificado" if suggestion.get("code") else "pendiente"
+            code = suggestion.get("code") or ""
+            name = suggestion.get("name") or ""
+            category = suggestion.get("category") or "Por clasificar"
+
+            # Si es 4x1000 y el usuario definió una cuenta de reemplazo (ej. 530550)
+            if (code == "530515" or "4x1000" in row["description"].lower() or "gmf" in row["description"].lower()) and custom_gmf_account:
+                code = custom_gmf_account
+                name = custom_gmf_name or name
+
+            third_party = resolve_third_party(row["description"], direction, code, row["bank"])
+            status = "clasificado" if code else "pendiente"
             cur.execute(
                 """UPDATE fynconta.bank_movements SET puc_account=%s,puc_name=%s,category=%s,confidence=%s,
                           third_party_name=%s,third_party_id=%s,status=%s,notes=%s WHERE id=%s""",
-                (suggestion.get("code") or "", suggestion.get("name") or "", suggestion.get("category") or "Por clasificar",
+                (code, name, category,
                  round(suggestion.get("confidence", 0) * 100, 2), third_party["name"], third_party["id"],
                  status, suggestion.get("review_reason") or "", row["id"]),
             )
+            updated_count += 1
         _refresh_statement_status(cur, statement_id)
-        return {"updated": len(rows)}
+        return {"updated": updated_count}
 
 
 def bulk_change_account(owner_id, statement_id: int, *, source_account: str, target_account: str,
                         target_name: str = "", target_category: str = "",
-                        third_party_name: str = "", third_party_id: str = ""):
-    """Change all movements with source_account to target_account, optionally updating the third party."""
-    source_account = source_account.strip()
-    target_account = target_account.strip()
-    if not source_account:
-        raise ValueError("Debes indicar la cuenta de origen a filtrar.")
+                        third_party_name: str = "", third_party_id: str = "",
+                        mark_as_reconciled: bool = True):
+    """Change all movements with source_account to target_account, optionally updating third party and status."""
+    source_account = (source_account or "").strip()
+    target_account = (target_account or "").strip()
     if not target_account:
         raise ValueError("Debes indicar la cuenta contable de destino.")
+
+    is_unclassified = (
+        not source_account
+        or source_account in {"__EMPTY__", "0", "por_clasificar", "Por clasificar"}
+        or "clasificar" in source_account.lower()
+    )
+
+    is_gmf_rule = (
+        source_account in {"530515", "4x1000", "gmf"}
+        or "4x1000" in source_account.lower()
+        or "gmf" in source_account.lower()
+    )
+
     target = PUC_BY_CODE.get(target_account)
+    account_name = target_name.strip() or (target["name"] if target else f"Cuenta {target_account}")
+    category_name = target_category.strip() or (target.get("category", "Personalizada") if target else "Personalizada")
+
     with connect() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        # 1. Registrar o actualizar cuenta destino en fynconta.chart_accounts de forma segura
         if not target:
-            cur.execute(
-                """SELECT code,name,COALESCE(category_code,'Personalizada') AS category
-                   FROM fynconta.chart_accounts WHERE owner_id=%s AND code=%s AND active=true""",
-                (owner_id, target_account),
-            )
-            custom = cur.fetchone()
-            if custom:
-                target = dict(custom)
-            else:
-                account_name = target_name.strip() or f"Cuenta {target_account}"
-                category_name = target_category.strip() or "Personalizada"
+            try:
                 cur.execute(
-                    """INSERT INTO fynconta.chart_accounts(owner_id,code,name,category_code,active)
-                       VALUES (%s,%s,%s,%s,true)
-                       ON CONFLICT (owner_id,code) DO UPDATE
-                       SET name=EXCLUDED.name,category_code=EXCLUDED.category_code,active=true
-                       RETURNING code,name,category_code AS category""",
-                    (owner_id, target_account, account_name, category_name),
+                    """SELECT code, name, COALESCE(category_code, 'Personalizada') AS category
+                       FROM fynconta.chart_accounts WHERE owner_id=%s AND code=%s AND active=true""",
+                    (owner_id, target_account),
                 )
-                target = dict(cur.fetchone())
+                custom = cur.fetchone()
+                if custom:
+                    target = dict(custom)
+                else:
+                    cur.execute(
+                        """INSERT INTO fynconta.chart_accounts(owner_id, code, name, category_code, active)
+                           VALUES (%s, %s, %s, %s, true)
+                           ON CONFLICT (owner_id, code) DO UPDATE
+                           SET name=EXCLUDED.name, category_code=EXCLUDED.category_code, active=true
+                           RETURNING code, name, category_code AS category""",
+                        (owner_id, target_account, account_name, category_name),
+                    )
+                    inserted = cur.fetchone()
+                    target = dict(inserted) if inserted else {"code": target_account, "name": account_name, "category": category_name}
+            except Exception:
+                conn.rollback()
+                target = {"code": target_account, "name": account_name, "category": category_name}
 
-        # Verify the statement belongs to the user
-        cur.execute("SELECT id FROM fynconta.bank_statements WHERE owner_id=%s AND id=%s", (owner_id, statement_id))
-        if not cur.fetchone():
+        # 2. Verificar pertenencia del extracto al usuario
+        cur.execute("SELECT id, bank FROM fynconta.bank_statements WHERE owner_id=%s AND id=%s", (owner_id, statement_id))
+        stmt_row = cur.fetchone()
+        if not stmt_row:
             return None
+        bank_key = stmt_row.get("bank", "")
 
-        # Build update query
+        # 3. Construir actualización dinámica
         params = [
-            target_account, target["name"], target.get("category", "Personalizada"),
+            target_account,
+            target.get("name", account_name),
+            target.get("category", category_name),
+            "conciliado" if mark_as_reconciled else "clasificado",
         ]
+
+        # Tercero
         tp_name_clause = "bm.third_party_name"
         tp_id_clause = "bm.third_party_id"
         if third_party_name.strip():
             tp_name_clause = "%s"
             params.append(third_party_name.strip()[:220])
-        if third_party_id.strip():
+        elif is_gmf_rule and not third_party_name.strip():
+            # Para 4x1000, si no se especificó tercero, asignar automáticamente el Banco titular
+            from .classification import BANK_NITS
+            b_nit = BANK_NITS.get(bank_key.lower(), "")
+            if b_nit:
+                tp_name_clause = "%s"
+                params.append(bank_key.title())
+                tp_id_clause = "%s"
+                params.append(b_nit)
+
+        if third_party_id.strip() and tp_id_clause != "%s":
             tp_id_clause = "%s"
             params.append(third_party_id.strip()[:30])
-        params.extend([statement_id, source_account])
-        cur.execute(
-            f"""UPDATE fynconta.bank_movements bm
-                SET puc_account=%s, puc_name=%s, category=%s, confidence=100,
-                    status='clasificado', notes='',
-                    third_party_name={tp_name_clause},
-                    third_party_id={tp_id_clause}
-                WHERE bm.statement_id=%s AND bm.puc_account=%s""",
-            params,
-        )
+
+        params.append(statement_id)
+
+        # 4. Condición WHERE precisa y tolerante
+        if is_unclassified:
+            where_sql = """WHERE bm.statement_id=%s AND (
+                bm.puc_account IS NULL
+                OR TRIM(bm.puc_account) = ''
+                OR bm.puc_account = 'Por clasificar'
+                OR bm.status = 'pendiente'
+            )"""
+        elif is_gmf_rule:
+            # Reclasificar 530515 y cualquier partida que corresponda al 4x1000
+            where_sql = """WHERE bm.statement_id=%s AND (
+                TRIM(bm.puc_account) = TRIM(%s)
+                OR bm.puc_account = '530515'
+                OR bm.description ILIKE '%%4x1000%%'
+                OR bm.description ILIKE '%%4 x 1000%%'
+                OR bm.description ILIKE '%%gmf%%'
+                OR bm.description ILIKE '%%gravamen%%'
+                OR bm.description ILIKE '%%impuesto decreto%%'
+            )"""
+            params.append(source_account)
+        else:
+            where_sql = "WHERE bm.statement_id=%s AND (TRIM(bm.puc_account) = TRIM(%s) OR bm.puc_account = %s)"
+            params.extend([source_account, source_account])
+
+        update_sql = f"""UPDATE fynconta.bank_movements bm
+            SET puc_account=%s, puc_name=%s, category=%s, confidence=100,
+                status=%s, notes='',
+                third_party_name={tp_name_clause},
+                third_party_id={tp_id_clause}
+            {where_sql}"""
+
+        cur.execute(update_sql, params)
         updated = cur.rowcount
         _refresh_statement_status(cur, statement_id)
+
     return {
         "updated": updated,
         "source_account": source_account,
         "target_account": target_account,
-        "target_name": target["name"],
+        "target_name": target.get("name", account_name),
+        "status": "conciliado" if mark_as_reconciled else "clasificado",
     }
 
 

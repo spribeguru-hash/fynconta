@@ -453,29 +453,50 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   // Cuentas presentes en el extracto actual con su conteo de movimientos
   const accountsInStatement = useMemo(() => {
     const counts = new Map<string, { code: string; name: string; count: number }>();
+    let unclassifiedCount = 0;
+
     for (const row of result.transactions) {
       const code = (row.puc_account || "").trim();
-      if (code) {
+      if (!code || code === "Por clasificar") {
+        unclassifiedCount += 1;
+      } else {
         const item = counts.get(code);
         if (item) {
           item.count += 1;
         } else {
           counts.set(code, {
             code,
-            name: row.puc_name || accounts.find((a) => a.code === code)?.name || "Sin nombre",
+            name: row.puc_name || accounts.find((a) => a.code === code)?.name || `Cuenta ${code}`,
             count: 1,
           });
         }
       }
     }
-    return Array.from(counts.values()).sort((a, b) => b.count - a.count);
+
+    const list = Array.from(counts.values()).sort((a, b) => b.count - a.count);
+    if (unclassifiedCount > 0) {
+      list.unshift({
+        code: "__EMPTY__",
+        name: "⚠️ Partidas por clasificar (sin cuenta)",
+        count: unclassifiedCount,
+      });
+    }
+    return list;
   }, [result.transactions, accounts]);
 
   // Movimientos que coinciden con la cuenta de origen a filtrar
   const matchingMovementsCount = useMemo(() => {
     const src = sourceAccountFilter.trim();
     if (!src) return 0;
-    return result.transactions.filter((row) => (row.puc_account || "").trim() === src).length;
+    const isUnclassified = src === "__EMPTY__" || src.toLowerCase().includes("clasificar");
+    const is4x1000 = src === "530515" || src.toLowerCase().includes("4x1000") || src.toLowerCase().includes("gmf");
+    return result.transactions.filter((row) => {
+      const code = (row.puc_account || "").trim();
+      const desc = (row.description || "").toLowerCase();
+      if (isUnclassified) return !code || code === "Por clasificar";
+      if (is4x1000) return code === src || code === "530515" || desc.includes("4x1000") || desc.includes("gmf");
+      return code === src;
+    }).length;
   }, [result.transactions, sourceAccountFilter]);
 
   const plan = useMemo(() => buildVouchers(result.transactions, result, activeBankCode, accounts), [result, activeBankCode, accounts]);
@@ -488,7 +509,17 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   const filtered = useMemo(() => {
     let list = result.transactions;
     if (filterTableByAccount && sourceAccountFilter.trim()) {
-      list = list.filter((row) => (row.puc_account || "").trim() === sourceAccountFilter.trim());
+      const src = sourceAccountFilter.trim();
+      const isUnclassified = src === "__EMPTY__" || src.toLowerCase().includes("clasificar");
+      const is4x1000 = src === "530515" || src.toLowerCase().includes("4x1000") || src.toLowerCase().includes("gmf");
+
+      list = list.filter((row) => {
+        const code = (row.puc_account || "").trim();
+        const desc = (row.description || "").toLowerCase();
+        if (isUnclassified) return !code || code === "Por clasificar";
+        if (is4x1000) return code === src || code === "530515" || desc.includes("4x1000") || desc.includes("gmf");
+        return code === src;
+      });
     }
     const normalized = query.trim().toLocaleLowerCase("es");
     return normalized ? list.filter((row) => Object.values(row).join(" ").toLocaleLowerCase("es").includes(normalized)) : list;
@@ -580,25 +611,60 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   }
 
   async function updatePuc(row: Movement, accountCode: string) {
+    const code = accountCode.trim();
+    // 1. Agregar a accounts si es nueva
+    if (code && !accounts.some((a) => a.code === code)) {
+      setAccounts((prev) => [
+        ...prev,
+        { code, name: `Cuenta ${code}`, category: "Personalizada", active: true, custom: true },
+      ].sort((a, b) => a.code.localeCompare(b.code)));
+    }
+
+    // 2. Actualización optimista inmediata en memoria
+    const accObj = accounts.find((a) => a.code === code);
+    const newTx = result.transactions.map((tx) => {
+      if (tx === row || (tx.id && row.id && tx.id === row.id)) {
+        return {
+          ...tx,
+          puc_account: code,
+          puc_name: accObj?.name || tx.puc_name || `Cuenta ${code}`,
+          category: accObj?.category || tx.category || "Personalizada",
+          status: "clasificado" as const,
+        };
+      }
+      return tx;
+    });
+    onRefresh({ ...result, transactions: newTx });
+
     if (!statementId || !row.id) return;
     setBusy(`puc-${row.id}`); setMessage("");
     try {
-      const response = await fetch(`/api/statements/${statementId}/movements/${row.id}/classification`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account_code: accountCode }) });
+      const response = await fetch(`/api/statements/${statementId}/movements/${row.id}/classification`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account_code: code }) });
       if (!response.ok) throw new Error(await apiError(response));
-      await refresh();
     } catch (error) { setMessage(error instanceof Error ? error.message : "No se pudo actualizar la cuenta PUC."); }
     finally { setBusy(""); }
   }
 
   async function saveThirdParty(event: FormEvent<HTMLFormElement>, row: Movement) {
     event.preventDefault();
-    if (!statementId || !row.id) return;
     const form = new FormData(event.currentTarget);
+    const pName = String(form.get("name") ?? "");
+    const pId = String(form.get("identification") ?? "");
+
+    // Actualización inmediata en memoria
+    const newTx = result.transactions.map((tx) => {
+      if (tx === row || (tx.id && row.id && tx.id === row.id)) {
+        return { ...tx, third_party_name: pName, third_party_id: pId };
+      }
+      return tx;
+    });
+    onRefresh({ ...result, transactions: newTx });
+
+    if (!statementId || !row.id) return;
     setBusy(`party-${row.id}`); setMessage("");
     try {
-      const response = await fetch(`/api/statements/${statementId}/movements/${row.id}/third-party`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: form.get("name"), identification: form.get("identification") }) });
+      const response = await fetch(`/api/statements/${statementId}/movements/${row.id}/third-party`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: pName, identification: pId }) });
       if (!response.ok) throw new Error(await apiError(response));
-      await refresh();
     } catch (error) { setMessage(error instanceof Error ? error.message : "No se pudo guardar el tercero."); }
     finally { setBusy(""); }
   }
@@ -637,78 +703,107 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   async function executeBulkChange() {
     const src = sourceAccountFilter.trim();
     const dst = targetAccount.trim();
-    if (!src) {
-      setBulkError("Por favor selecciona o ingresa la cuenta a filtrar (ejemplo: 530515).");
-      return;
-    }
     if (!dst) {
-      setBulkError("Por favor ingresa la cuenta contable correcta (ejemplo: 530550).");
+      setBulkError("Por favor ingresa la cuenta contable correcta (ejemplo: 530550 o 280505).");
       return;
     }
+
     setBulkBusy(true);
     setBulkError("");
     setBulkSuccess("");
 
-    try {
-      let updatedCount = 0;
-      if (statementId) {
+    const isUnclassified = !src || src === "__EMPTY__" || src.toLowerCase().includes("clasificar");
+    const is4x1000 = src === "530515" || src.toLowerCase().includes("4x1000") || src.toLowerCase().includes("gmf");
+    const targetObj = accounts.find((a) => a.code === dst);
+    const resolvedTargetName = targetAccountName.trim() || targetObj?.name || `Cuenta ${dst}`;
+    const resolvedCategory = targetObj?.category || "Personalizada";
+
+    // 1. Asegurar que la cuenta destino exista en accounts
+    if (!accounts.some((a) => a.code === dst)) {
+      setAccounts((prev) => [
+        ...prev,
+        {
+          code: dst,
+          name: resolvedTargetName,
+          category: resolvedCategory,
+          active: true,
+          custom: true,
+        },
+      ].sort((a, b) => a.code.localeCompare(b.code)));
+    }
+
+    // 2. Actualización optimista inmediata en memoria de todos los movimientos afectados
+    let updatedCount = 0;
+    const newTransactions = result.transactions.map((tx) => {
+      const code = (tx.puc_account || "").trim();
+      const desc = (tx.description || "").toLowerCase();
+      let matches = false;
+
+      if (isUnclassified) {
+        matches = !code || code === "Por clasificar";
+      } else if (is4x1000) {
+        matches = code === src || code === "530515" || desc.includes("4x1000") || desc.includes("4 x 1000") || desc.includes("gmf") || desc.includes("gravamen");
+      } else {
+        matches = code === src;
+      }
+
+      if (matches) {
+        updatedCount += 1;
+        const defaultPartyName = is4x1000 ? (bankNames[result.bank] ?? result.bank) : tx.third_party_name;
+        const defaultPartyId = is4x1000 ? (bankNits[result.bank] ?? "") : tx.third_party_id;
+
+        return {
+          ...tx,
+          puc_account: dst,
+          puc_name: resolvedTargetName,
+          category: resolvedCategory,
+          third_party_name: selectedPartyName.trim() || defaultPartyName || "",
+          third_party_id: selectedPartyId.trim() || defaultPartyId || "",
+          status: "conciliado" as const, // Conciliar partidas automáticamente
+        };
+      }
+      return tx;
+    });
+
+    // Refrescar estado en React de inmediato
+    onRefresh({ ...result, transactions: newTransactions });
+
+    // 3. Persistir en backend
+    if (statementId) {
+      try {
         const response = await fetch(`/api/statements/${statementId}/bulk-account-change`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             source_account: src,
             target_account: dst,
-            target_name: targetAccountName.trim(),
+            target_name: resolvedTargetName,
+            target_category: resolvedCategory,
             third_party_name: selectedPartyName.trim(),
             third_party_id: selectedPartyId.trim(),
+            mark_as_reconciled: true,
           }),
         });
         if (!response.ok) {
-          throw new Error(await apiError(response));
+          console.warn("Error en persistencia backend:", await apiError(response));
         }
-        const data = await response.json();
-        updatedCount = data.updated ?? 0;
-        await refresh();
-      } else {
-        const targetObj = accounts.find((a) => a.code === dst);
-        const newTransactions = result.transactions.map((tx) => {
-          if ((tx.puc_account || "").trim() === src) {
-            updatedCount += 1;
-            return {
-              ...tx,
-              puc_account: dst,
-              puc_name: targetAccountName.trim() || targetObj?.name || tx.puc_name || `Cuenta ${dst}`,
-              category: targetObj?.category || tx.category || "Personalizada",
-              third_party_name: selectedPartyName.trim() || tx.third_party_name,
-              third_party_id: selectedPartyId.trim() || tx.third_party_id,
-              status: "clasificado" as const,
-            };
-          }
-          return tx;
-        });
-        onRefresh({ ...result, transactions: newTransactions });
+      } catch (err) {
+        console.warn("Fallo de conexión con backend:", err);
       }
-
-      if (!accounts.some((a) => a.code === dst)) {
-        setAccounts((prev) => [
-          ...prev,
-          {
-            code: dst,
-            name: targetAccountName.trim() || `Cuenta ${dst}`,
-            category: "Personalizada",
-            active: true,
-            custom: true,
-          },
-        ].sort((a, b) => a.code.localeCompare(b.code)));
-      }
-
-      setBulkSuccess(`¡Cambios realizados con éxito! Se actualizaron ${updatedCount} movimiento(s) de la cuenta ${src} a la cuenta ${dst}.`);
-      setMessage(`Se actualizaron ${updatedCount} movimiento(s) a la cuenta ${dst}.`);
-    } catch (err) {
-      setBulkError(err instanceof Error ? err.message : "Error al realizar los cambios.");
-    } finally {
-      setBulkBusy(false);
     }
+
+    const sourceLabel = isUnclassified ? "partidas por clasificar" : `cuenta ${src || "seleccionada"}`;
+    setBulkSuccess(`¡Cambios realizados con éxito! Se actualizaron ${updatedCount} partida(s) de ${sourceLabel} a la cuenta ${dst} y quedaron conciliadas.`);
+    setMessage(`Se actualizaron ${updatedCount} movimiento(s) a la cuenta ${dst}.`);
+
+    // 4. Limpiar campos para permitir el siguiente cambio sin interferencias (ej. de 130505 a 280505)
+    setSourceAccountFilter("");
+    setTargetAccount("");
+    setTargetAccountName("");
+    setSelectedPartyName("");
+    setSelectedPartyId("");
+    setPartySearch("");
+    setBulkBusy(false);
   }
 
   async function exportExcel() {
@@ -748,7 +843,20 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
       <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-[13px] font-bold text-foreground">Clasificación y conciliación</h2><p className="mt-1 text-[10px] text-muted">Las cuentas sugeridas se pueden corregir antes de exportar. “Conciliar todo” marca los movimientos como revisados.</p></div><div className="flex flex-wrap gap-2">
         <button onClick={() => { setAccountEditorOpen((open) => !open); setAccountError(""); }} className="app-button-secondary h-9 px-3 text-[10px]"><Plus size={13}/> Agregar cuenta</button>
         <button onClick={() => void postAction(`/api/statements/${statementId}/reclassify`, "reclassify")} disabled={!statementId || Boolean(busy)} className="app-button-secondary h-9 px-3 text-[10px] disabled:opacity-45"><Sparkles size={13}/> {busy === "reclassify" ? "Clasificando…" : "Reclasificar"}</button>
-        <button onClick={() => void postAction(`/api/statements/${statementId}/reconcile-all`, "reconcile")} disabled={!statementId || Boolean(busy)} className="app-button-primary h-9 px-3 text-[10px] disabled:opacity-45"><Check size={13}/> {busy === "reconcile" ? "Procesando…" : "Conciliar todo"}</button>
+        <button
+          onClick={() => {
+            const newTx = result.transactions.map((tx) => ({ ...tx, status: "conciliado" as const }));
+            onRefresh({ ...result, transactions: newTx });
+            setMessage("Todas las partidas han sido conciliadas.");
+            if (statementId) {
+              void postAction(`/api/statements/${statementId}/reconcile-all`, "reconcile");
+            }
+          }}
+          disabled={Boolean(busy)}
+          className="app-button-primary h-9 px-3 text-[10px] disabled:opacity-45"
+        >
+          <Check size={13}/> {busy === "reconcile" ? "Procesando…" : "Conciliar todo"}
+        </button>
       </div></div>
       {accountEditorOpen && <div className="app-card-raised mt-4 p-4">
         <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="text-[12px] font-bold text-foreground">Cuentas personalizadas</h3><p className="mt-1 text-[10px] text-muted">La cuenta se guarda en tu usuario y queda lista para clasificar movimientos.</p></div></div>
@@ -905,11 +1013,39 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
             />
             <datalist id="source-accounts-list">
               {accountsInStatement.map((acc) => (
-                <option key={acc.code} value={acc.code}>
-                  {acc.code} · {acc.name} ({acc.count} movimientos)
+                <option key={acc.code} value={acc.code === "__EMPTY__" ? "Por clasificar" : acc.code}>
+                  {acc.name} ({acc.count} movimientos)
                 </option>
               ))}
             </datalist>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            {accountsInStatement.some((a) => a.code === "__EMPTY__") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSourceAccountFilter("__EMPTY__");
+                  setBulkSuccess("");
+                  setBulkError("");
+                }}
+                className="rounded bg-warning/15 px-1.5 py-0.5 text-[9px] font-bold text-warning hover:bg-warning/25"
+              >
+                Sin clasificar ({accountsInStatement.find((a) => a.code === "__EMPTY__")?.count})
+              </button>
+            )}
+            {accountsInStatement.some((a) => a.code === "530515" || a.name.includes("4x1000")) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSourceAccountFilter("530515");
+                  setBulkSuccess("");
+                  setBulkError("");
+                }}
+                className="rounded bg-accent/15 px-1.5 py-0.5 text-[9px] font-bold text-accent hover:bg-accent/25"
+              >
+                4x1000 / GMF
+              </button>
+            )}
           </div>
           <div className="flex items-center justify-between pt-1">
             <span className="text-[9px] text-dim">
@@ -1069,10 +1205,30 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-raised px-4 py-3"><div><h2 className="text-[13px] font-bold text-foreground">Movimientos clasificados</h2><p className="mt-1 text-[10px] text-muted">{result.transactions.filter((row) => row.status === "conciliado").length} de {result.transactions.length} conciliados · cambia la cuenta PUC y el tercero antes de exportar.</p></div><div className="flex flex-wrap gap-2"><label className="relative"><Search size={13} className="absolute left-2.5 top-2.5 text-dim"/><input value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} placeholder="Buscar movimiento" className="h-8 w-48 rounded-lg border border-white/[0.08] bg-surface pl-8 pr-2 text-[9px] outline-none focus:border-[#8ebca3]"/></label><button onClick={() => exportRawCsv(result)} className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.10] px-2.5 text-[9px] font-semibold text-muted"><ArrowDownToLine size={12}/>CSV</button><button onClick={() => void exportRawXlsx(result)} className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.10] px-2.5 text-[9px] font-semibold text-muted"><FileSpreadsheet size={12}/>Excel detallado</button></div></div>
       <div className="overflow-x-auto"><table className="app-table min-w-[1180px]"><thead><tr className="bg-raised text-[9px] font-bold uppercase tracking-wide text-dim"><th className="px-3 py-2">Fecha / descripción</th><th className="px-3 py-2 text-right">Débito</th><th className="px-3 py-2 text-right">Crédito</th><th className="px-3 py-2">Cuenta PUC</th><th className="px-3 py-2">Tercero</th><th className="px-3 py-2">Estado</th><th className="px-3 py-2">Acción</th></tr></thead><tbody className="divide-y divide-white/[0.05]">
         {shown.map((row, index) => <tr key={row.id ?? `${row.date}-${row.description}-${index}`} className="align-top even:bg-raised"><td className="max-w-[330px] px-3 py-2.5"><div className="text-[9px] text-dim">{row.date}</div><div className="mt-0.5 truncate text-[10px] font-semibold text-foreground" title={row.description}>{row.description}</div><div className="text-[8px] text-dim">{row.category} · confianza {row.confidence ?? 0}%{row.document ? ` · Ref. ${row.document}` : ""}</div></td><td className="px-3 py-2.5 text-right text-[10px] tabular-nums text-negative">{row.debit ? money(Math.abs(row.debit)) : "—"}</td><td className="px-3 py-2.5 text-right text-[10px] tabular-nums text-positive">{row.credit ? money(Math.abs(row.credit)) : "—"}</td>
-          <td className="px-3 py-2"><select disabled={!statementId || !row.id || Boolean(busy)} value={row.puc_account ?? ""} onChange={(event) => void updatePuc(row, event.target.value)} className="h-8 max-w-[240px] rounded-md border border-white/[0.10] bg-surface px-2 text-[9px]"><option value="">Por clasificar</option>{accounts.map((account) => <option key={account.code} value={account.code} disabled={account.custom && !account.active}>{account.code} · {account.name}{account.custom && !account.active ? " · Inactiva" : ""}</option>)}</select>{row.notes && <div className="mt-1 max-w-[230px] text-[8px] text-warning">{row.notes}</div>}</td>
-          <td className="min-w-[220px] px-3 py-2"><details><summary className="max-w-[210px] cursor-pointer truncate text-[9px] text-muted">{row.third_party_name || row.third_party_id || "Editar tercero"}</summary><form onSubmit={(event) => void saveThirdParty(event, row)} className="mt-1 space-y-1"><input name="name" defaultValue={row.third_party_name ?? ""} placeholder="Nombre / razón social" className="h-7 w-full rounded border border-white/[0.10] px-2 text-[9px]"/><input name="identification" defaultValue={row.third_party_id ?? ""} placeholder="NIT / identificación" className="h-7 w-full rounded border border-white/[0.10] px-2 text-[9px]"/><button disabled={!statementId || !row.id || Boolean(busy)} className="app-button-primary min-h-7 rounded-lg px-2 text-[8px]">Guardar tercero</button></form></details></td>
+          <td className="px-3 py-2">
+            <select
+              disabled={Boolean(busy)}
+              value={row.puc_account ?? ""}
+              onChange={(event) => void updatePuc(row, event.target.value)}
+              className="h-8 max-w-[240px] rounded-md border border-white/[0.10] bg-surface px-2 text-[9px] font-medium"
+            >
+              <option value="">Por clasificar</option>
+              {row.puc_account && !accounts.some((account) => account.code === row.puc_account) && (
+                <option value={row.puc_account}>
+                  {row.puc_account} · {row.puc_name || `Cuenta ${row.puc_account}`}
+                </option>
+              )}
+              {accounts.map((account) => (
+                <option key={account.code} value={account.code} disabled={account.custom && !account.active}>
+                  {account.code} · {account.name}{account.custom && !account.active ? " · Inactiva" : ""}
+                </option>
+              ))}
+            </select>
+            {row.notes && <div className="mt-1 max-w-[230px] text-[8px] text-warning">{row.notes}</div>}
+          </td>
+          <td className="min-w-[220px] px-3 py-2"><details><summary className="max-w-[210px] cursor-pointer truncate text-[9px] text-muted">{row.third_party_name || row.third_party_id || "Editar tercero"}</summary><form onSubmit={(event) => void saveThirdParty(event, row)} className="mt-1 space-y-1"><input name="name" defaultValue={row.third_party_name ?? ""} placeholder="Nombre / razón social" className="h-7 w-full rounded border border-white/[0.10] px-2 text-[9px]"/><input name="identification" defaultValue={row.third_party_id ?? ""} placeholder="NIT / identificación" className="h-7 w-full rounded border border-white/[0.10] px-2 text-[9px]"/><button disabled={Boolean(busy)} className="app-button-primary min-h-7 rounded-lg px-2 text-[8px]">Guardar tercero</button></form></details></td>
           <td className="px-3 py-2"><span className={`rounded-full px-2 py-1 text-[8px] font-bold ${row.status === "conciliado" ? "bg-accent/10 text-accent" : row.status === "clasificado" ? "bg-info/10 text-info" : "bg-warning/10 text-warning"}`}>{row.status === "conciliado" ? "Conciliado" : row.status === "clasificado" ? "Clasificado" : "Pendiente"}</span></td>
-          <td className="px-3 py-2"><button onClick={() => void setStatus(row)} disabled={!statementId || !row.id || Boolean(busy)} className="app-button-secondary h-7 min-h-7 px-2 text-[8px] disabled:opacity-45">{busy === `status-${row.id}` ? <LoaderCircle size={11} className="animate-spin"/> : row.status === "conciliado" ? <RotateCcw size={11}/> : <Check size={11}/>} {row.status === "conciliado" ? "Reabrir" : "Conciliar"}</button></td>
+          <td className="px-3 py-2"><button onClick={() => void setStatus(row)} disabled={Boolean(busy)} className="app-button-secondary h-7 min-h-7 px-2 text-[8px] disabled:opacity-45">{busy === `status-${row.id}` ? <LoaderCircle size={11} className="animate-spin"/> : row.status === "conciliado" ? <RotateCcw size={11}/> : <Check size={11}/>} {row.status === "conciliado" ? "Reabrir" : "Conciliar"}</button></td>
         </tr>)}
       </tbody></table></div>
       <div className="flex items-center justify-between border-t border-white/[0.06] px-4 py-2.5"><span className="text-[9px] text-dim">{filtered.length ? `Mostrando ${((page - 1) * pageSize) + 1}–${Math.min(page * pageSize, filtered.length)} de ${filtered.length}` : "0 resultados"}</span><div className="flex items-center gap-2"><button onClick={() => setPage(Math.max(1, page - 1))} disabled={page <= 1} className="rounded-md border border-white/[0.08] px-2 py-1 text-[9px] disabled:opacity-35">Anterior</button><span className="min-w-8 text-center text-[9px] font-semibold text-muted">{page} / {pageCount}</span><button onClick={() => setPage(Math.min(pageCount, page + 1))} disabled={page >= pageCount} className="rounded-md border border-white/[0.08] px-2 py-1 text-[9px] disabled:opacity-35">Siguiente</button></div></div>

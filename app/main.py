@@ -102,6 +102,7 @@ class BulkAccountChangePayload(BaseModel):
     target_category: str = ""
     third_party_name: str = ""
     third_party_id: str = ""
+    mark_as_reconciled: bool = True
 
 
 @app.post("/auth/register")
@@ -398,6 +399,7 @@ def bulk_account_change(statement_id: int, payload: BulkAccountChangePayload, re
             target_category=payload.target_category,
             third_party_name=payload.third_party_name,
             third_party_id=payload.third_party_id,
+            mark_as_reconciled=payload.mark_as_reconciled,
         )
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
