@@ -2,7 +2,7 @@
 
 import ExcelJS from "exceljs";
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import { ArrowDownToLine, ArrowRightLeft, Check, ChevronDown, CircleAlert, FileSpreadsheet, Filter, LoaderCircle, Plus, RotateCcw, Search, Sparkles, Trash2, UserCheck, Users } from "lucide-react";
+import { AlertTriangle, ArrowDownToLine, ArrowRightLeft, Check, CheckCircle2, ChevronDown, CircleAlert, FileSpreadsheet, Filter, LoaderCircle, Plus, RotateCcw, Search, Settings, Sparkles, Trash2, UserCheck, Users } from "lucide-react";
 import { apiError, refreshSavedStatement } from "@/lib/statement-workflow-api";
 import { PUC_ACCOUNTS } from "@/lib/statement-types-data";
 import type { ExtractResult, Movement } from "@/lib/statement-types";
@@ -49,6 +49,48 @@ const formatDate = (value: string | null | undefined, periodStart?: string, peri
   if (!local[3] && startYear && endYear > startYear && month < startMonth) year = endYear;
   if (!year || month < 1 || month > 12 || day < 1 || day > new Date(year, month, 0).getDate()) return "";
   return `${String(day).padStart(2, "0")}/${String(month).padStart(2, "0")}/${year}`;
+};
+
+export const formatIsoDate = (value: string | null | undefined, periodStart?: string, periodEnd?: string) => {
+  const raw = (value ?? "").trim();
+  const iso = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (iso) return `${iso[1]}-${iso[2].padStart(2, "0")}-${iso[3].padStart(2, "0")}`;
+
+  const local = raw.match(/^(\d{1,2})[/.\-](\d{1,2})(?:[/.\-](\d{2,4}))?$/);
+  if (!local) return "";
+  const day = Number(local[1]);
+  const month = Number(local[2]);
+  let year = local[3] ? Number(local[3]) : Number((periodStart ?? periodEnd ?? "").match(/(?:^|\D)(\d{4})(?:\D|$)/)?.[1]);
+  if (year > 0 && year < 100) year += year < 50 ? 2000 : 1900;
+  const startYear = Number((periodStart ?? "").match(/(?:^|\D)(\d{4})(?:\D|$)/)?.[1]);
+  const endYear = Number((periodEnd ?? "").match(/(?:^|\D)(\d{4})(?:\D|$)/)?.[1]);
+  const startText = periodStart ?? "";
+  const startMonth = Number(startText.match(/^\d{4}[-/](\d{1,2})[-/]/)?.[1] ?? startText.match(/^\d{1,2}[-/](\d{1,2})[-/]\d{4}$/)?.[1]);
+  if (!local[3] && startYear && endYear > startYear && month < startMonth) year = endYear;
+  if (!year || month < 1 || month > 12 || day < 1 || day > new Date(year, month, 0).getDate()) return "";
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+};
+
+export const cleanNit = (val: string | null | undefined, stripDv = true) => {
+  if (!val) return "";
+  const trimmed = val.trim();
+  if (stripDv && trimmed.includes("-")) {
+    const parts = trimmed.split("-");
+    return parts[0].replace(/[^\d]/g, "");
+  }
+  return trimmed.replace(/[^\d]/g, "");
+};
+
+export const isAuxiliaryAccount = (code: string | null | undefined) => {
+  if (!code) return false;
+  return code.replace(/\D/g, "").length >= 6;
+};
+
+export type AliaddoConfig = {
+  egresoCode: string;
+  ingresoCode: string;
+  costCenter: string;
+  stripDv: boolean;
 };
 
 type Reconciliation = { expected: number; closing: number; difference: number; status: "cuadra" | "diferencia" | "incompleto"; movementDifference: number };
@@ -155,7 +197,7 @@ function setHeader(sheet: ExcelJS.Worksheet, color = "FFDCFCE7") {
   row.height = 22;
 }
 
-async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target: Target) {
+async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target: Target, aliaddoConfig?: AliaddoConfig) {
   const wb = new ExcelJS.Workbook();
   wb.creator = "FynConta";
   const sheet = wb.addWorksheet(target === "siigo" ? "Comprobantes" : target === "worldoffice" ? "Movimientos" : target === "universal" ? "Libro Diario" : "Asientos", { views: [{ state: "frozen", ySplit: 1 }] });
@@ -177,13 +219,49 @@ async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target
     [14, 18, 14, 16, 28, 20, 30, 18, 18, 38, 18].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
     for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.number, voucher.type === "CI" ? "Comprobante de Ingreso (CI)" : "Comprobante de Egreso (CE)", voucherDate(voucher.date), line.code, line.name, line.nit, line.thirdParty, line.debit ? line.debit / 100 : 0, line.credit ? line.credit / 100 : 0, line.description, "Oficina Principal"]);
   } else {
+    // Plantilla ALIADDO: Estricta en partida doble, fechas YYYY-MM-DD y valores limpios
+    const egreso = aliaddoConfig?.egresoCode?.trim() || "CE";
+    const ingreso = aliaddoConfig?.ingresoCode?.trim() || "CI";
+    const costCenter = aliaddoConfig?.costCenter?.trim() || "Oficina Principal";
+    const stripDv = aliaddoConfig?.stripDv !== false;
+
     sheet.addRow(["Tipo documento", "Consecutivo", "Fecha", "Fecha vencimiento", "Codigo cuenta", "Identificación del contacto", "Centro costo", "Debito", "Credito", "Base", "Descripcion", "Descripcion movimiento"]);
-    [14, 12, 12, 16, 14, 20, 20, 16, 16, 12, 30, 34].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
-    for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.type, voucher.number, voucherDate(voucher.date), voucherDate(voucher.date), line.code, line.nit, "Oficina Principal", line.debit ? line.debit / 100 : "", line.credit ? line.credit / 100 : "", "", line.description, voucher.description]);
+    [14, 12, 14, 16, 16, 22, 20, 16, 16, 12, 32, 36].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
+    for (const voucher of vouchers) {
+      const docType = voucher.type === "CE" ? egreso : ingreso;
+      const isoDate = formatIsoDate(voucher.date, result.header.period_start, result.header.period_end);
+      for (const line of voucher.lines) {
+        const contactNit = cleanNit(line.nit, stripDv);
+        const debitVal = line.debit > 0 ? Number((line.debit / 100).toFixed(2)) : "";
+        const creditVal = line.credit > 0 ? Number((line.credit / 100).toFixed(2)) : "";
+        sheet.addRow([
+          docType,
+          voucher.number,
+          isoDate,
+          isoDate,
+          line.code,
+          contactNit,
+          costCenter,
+          debitVal,
+          creditVal,
+          "",
+          line.description,
+          voucher.description,
+        ]);
+      }
+    }
   }
   setHeader(sheet, target === "siigo" ? "FFE0F2FE" : target === "worldoffice" ? "FFF3E8FF" : target === "helisa" ? "FFFEF3C7" : "FFDCFCE7");
-  const moneyColumns = target === "siigo" ? [10, 11] : target === "worldoffice" ? [8, 9] : target === "helisa" ? [7, 8] : target === "universal" ? [8, 9] : [8, 9];
-  for (let row = 2; row <= sheet.rowCount; row++) for (const column of moneyColumns) sheet.getCell(row, column).numFmt = "#,##0.00;[Red]-#,##0.00;–";
+  if (target === "aliaddo") {
+    // Formato numérico limpio para Aliaddo sin símbolos de moneda
+    for (let row = 2; row <= sheet.rowCount; row++) {
+      sheet.getCell(row, 8).numFmt = "0.00;[Red]-0.00;–";
+      sheet.getCell(row, 9).numFmt = "0.00;[Red]-0.00;–";
+    }
+  } else {
+    const moneyColumns = target === "siigo" ? [10, 11] : target === "worldoffice" ? [8, 9] : target === "helisa" ? [7, 8] : target === "universal" ? [8, 9] : [8, 9];
+    for (let row = 2; row <= sheet.rowCount; row++) for (const column of moneyColumns) sheet.getCell(row, column).numFmt = "#,##0.00;[Red]-#,##0.00;–";
+  }
 
   const summary = wb.addWorksheet(target === "aliaddo" ? "Resumen" : "Resumen Extracto");
   summary.getColumn(1).width = 55;
@@ -221,6 +299,116 @@ async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target
   return new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 }
 
+export type AliaddoIssue = { type: "error" | "warning" | "success"; title: string; message: string };
+
+function validateAliaddoExport(
+  vouchers: Voucher[],
+  result: ExtractResult,
+  bankCode: string
+): { isReady: boolean; hasErrors: boolean; issues: AliaddoIssue[] } {
+  const issues: AliaddoIssue[] = [];
+  let hasErrors = false;
+
+  // 1. Regla de Oro: Partida Doble
+  let unbalancedCount = 0;
+  for (const v of vouchers) {
+    const totalDebit = v.lines.reduce((s, l) => s + l.debit, 0);
+    const totalCredit = v.lines.reduce((s, l) => s + l.credit, 0);
+    if (totalDebit !== totalCredit) {
+      unbalancedCount++;
+    }
+  }
+  if (unbalancedCount > 0) {
+    hasErrors = true;
+    issues.push({
+      type: "error",
+      title: "Partida Doble Desbalanceada",
+      message: `Hay ${unbalancedCount} comprobante(s) con diferencia entre Débitos y Créditos. Aliaddo rechaza el bloque completo si no cuadra al centavo exacto.`,
+    });
+  } else {
+    issues.push({
+      type: "success",
+      title: "Partida Doble",
+      message: "Débitos y Créditos balanceados al centavo en el 100% de los comprobantes.",
+    });
+  }
+
+  // 2. Cuentas Contables (PUC): Solo auxiliares de último nivel (>= 6 dígitos)
+  const nonAuxiliaryCodes = new Set<string>();
+  if (!isAuxiliaryAccount(bankCode)) {
+    nonAuxiliaryCodes.add(bankCode);
+  }
+  for (const v of vouchers) {
+    for (const l of v.lines) {
+      if (!isAuxiliaryAccount(l.code)) {
+        nonAuxiliaryCodes.add(l.code);
+      }
+    }
+  }
+  if (nonAuxiliaryCodes.size > 0) {
+    hasErrors = true;
+    issues.push({
+      type: "error",
+      title: "Cuentas no auxiliares",
+      message: `Cuentas detectadas con menos de 6 dígitos: [${Array.from(nonAuxiliaryCodes).join(", ")}]. Aliaddo rechaza cuentas de grupo o mayor; solo permite cuentas de movimiento de último nivel.`,
+    });
+  } else {
+    issues.push({
+      type: "success",
+      title: "Cuentas Auxiliares (PUC)",
+      message: "Todas las cuentas contables asignadas tienen 6 o más dígitos.",
+    });
+  }
+
+  // 3. Terceros (NIT / Cédula)
+  let missingNitLines = 0;
+  for (const v of vouchers) {
+    for (const l of v.lines) {
+      if (!cleanNit(l.nit)) {
+        missingNitLines++;
+      }
+    }
+  }
+  if (missingNitLines > 0) {
+    issues.push({
+      type: "warning",
+      title: "Identificación de Terceros pendiente",
+      message: `Hay ${missingNitLines} línea(s) sin NIT o cédula asignada. El número de identificación debe existir previamente creado en el maestro de terceros de Aliaddo para que no falle la importación.`,
+    });
+  } else {
+    issues.push({
+      type: "success",
+      title: "Terceros con NIT / Cédula",
+      message: "Todas las líneas de banco y contrapartida cuentan con identificación asignada.",
+    });
+  }
+
+  // 4. Fechas YYYY-MM-DD
+  let invalidDateCount = 0;
+  for (const v of vouchers) {
+    const d = formatIsoDate(v.date, result.header.period_start, result.header.period_end);
+    if (!d || !/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      invalidDateCount++;
+    }
+  }
+  if (invalidDateCount > 0) {
+    hasErrors = true;
+    issues.push({
+      type: "error",
+      title: "Formato de fechas",
+      message: `Hay ${invalidDateCount} comprobante(s) con fechas inválidas. Aliaddo exige estrictamente formato YYYY-MM-DD.`,
+    });
+  } else {
+    issues.push({
+      type: "success",
+      title: "Formato de fechas",
+      message: "Todas las fechas estructuradas estrictamente en formato YYYY-MM-DD.",
+    });
+  }
+
+  return { isReady: !hasErrors, hasErrors, issues };
+}
+
 export function StatementWorkflow({ result, onRefresh }: Props) {
   const reconciliation = useMemo(() => computeReconciliation(result), [result]);
   const [target, setTarget] = useState<Target>("aliaddo");
@@ -240,6 +428,13 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   const [page, setPage] = useState(1);
   const statementId = result.persistence?.statement_id ?? result.statement_id;
   const activeBankCode = customBankCode.trim() || bankCode;
+
+  // Estados para parametrización y validación técnica de Aliaddo
+  const [aliaddoEgresoCode, setAliaddoEgresoCode] = useState("CE");
+  const [aliaddoIngresoCode, setAliaddoIngresoCode] = useState("CI");
+  const [aliaddoCostCenter, setAliaddoCostCenter] = useState("Oficina Principal");
+  const [aliaddoStripDv, setAliaddoStripDv] = useState(true);
+  const [aliaddoConfigOpen, setAliaddoConfigOpen] = useState(false);
 
   // Estados para el cambio masivo de cuentas y búsqueda de terceros
   const [sourceAccountFilter, setSourceAccountFilter] = useState("");
@@ -284,6 +479,11 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   }, [result.transactions, sourceAccountFilter]);
 
   const plan = useMemo(() => buildVouchers(result.transactions, result, activeBankCode, accounts), [result, activeBankCode, accounts]);
+
+  // Validación técnica para Aliaddo (Partida doble, cuentas auxiliares, NIT y fechas)
+  const aliaddoValidation = useMemo(() => {
+    return validateAliaddoExport(plan.vouchers, result, activeBankCode);
+  }, [plan.vouchers, result, activeBankCode]);
 
   const filtered = useMemo(() => {
     let list = result.transactions;
@@ -512,9 +712,19 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   }
 
   async function exportExcel() {
+    if (target === "aliaddo" && aliaddoValidation.hasErrors) {
+      const errorMsg = aliaddoValidation.issues.filter((i) => i.type === "error").map((i) => i.message).join(" ");
+      setMessage(`No se puede exportar a Aliaddo: ${errorMsg}`);
+      return;
+    }
     setBusy("export"); setMessage("");
     try {
-      const blob = await createWorkbook(result, plan.vouchers, target);
+      const blob = await createWorkbook(result, plan.vouchers, target, {
+        egresoCode: aliaddoEgresoCode,
+        ingresoCode: aliaddoIngresoCode,
+        costCenter: aliaddoCostCenter,
+        stripDv: aliaddoStripDv,
+      });
       const base = result.filename.replace(/\.pdf$/i, "").replace(/[^\w-]+/g, "-") || "extracto";
       const softwareName = target === "worldoffice" ? "WorldOffice" : target === "universal" ? "Universal" : target.toUpperCase();
       downloadBlob(`FynConta_${softwareName}_${base}.xlsx`, blob);
@@ -554,8 +764,103 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
       <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(180px,1fr)_minmax(180px,1fr)_auto] sm:items-end">
         <label><span className="mb-1 block text-[9px] font-bold uppercase tracking-wide text-dim">Formato de Excel</span><span className="relative block"><select value={target} onChange={(event) => setTarget(event.target.value as Target)} className="h-9 w-full appearance-none rounded-lg border border-white/[0.10] bg-surface px-3 pr-8 text-[10px] font-semibold text-foreground">{software.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.description}</option>)}</select><ChevronDown size={13} className="pointer-events-none absolute right-3 top-3 text-dim"/></span></label>
         <label><span className="mb-1 block text-[9px] font-bold uppercase tracking-wide text-dim">Cuenta PUC bancaria</span><input value={customBankCode || bankCode} onChange={(event) => setCustomBankCode(event.target.value)} list="bank-puc-options" className="h-9 w-full rounded-lg border border-white/[0.10] px-3 text-[10px] font-semibold text-foreground"/><datalist id="bank-puc-options">{bankAccountOptions.map(([code, label]) => <option key={code} value={code}>{label}</option>)}</datalist></label>
-        <button onClick={() => void exportExcel()} disabled={plan.vouchers.length === 0 || Boolean(busy)} className="app-button-primary h-9 px-3 text-[10px] disabled:opacity-45"><ArrowDownToLine size={13}/>{busy === "export" ? "Creando…" : `Exportar ${plan.vouchers.length} asientos (.xlsx)`}</button>
+        <button onClick={() => void exportExcel()} disabled={plan.vouchers.length === 0 || Boolean(busy) || (target === "aliaddo" && aliaddoValidation.hasErrors)} className="app-button-primary h-9 px-3 text-[10px] disabled:opacity-45"><ArrowDownToLine size={13}/>{busy === "export" ? "Creando…" : `Exportar ${plan.vouchers.length} asientos (.xlsx)`}</button>
       </div>
+
+      {target === "aliaddo" && (
+        <div className="mt-3 rounded-xl border border-[#176b50]/30 bg-[#12241c]/50 p-3.5 text-[10px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-2.5">
+            <div className="flex items-center gap-2">
+              <span className={`grid size-6 place-items-center rounded-md ${aliaddoValidation.isReady ? "bg-positive/20 text-positive" : "bg-warning/20 text-warning"}`}>
+                {aliaddoValidation.isReady ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+              </span>
+              <div>
+                <span className="font-bold text-foreground">Reglas técnicas para Aliaddo (Validación previa)</span>
+                <span className="ml-2 text-[9px] text-muted">Partida doble, cuentas auxiliares, NITs y fechas YYYY-MM-DD</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAliaddoConfigOpen((o) => !o)}
+              className="inline-flex items-center gap-1 rounded-md border border-white/[0.10] bg-surface px-2 py-1 text-[9px] font-semibold text-muted hover:text-foreground"
+            >
+              <Settings size={11} /> {aliaddoConfigOpen ? "Ocultar parámetros" : "Parametrizar comprobantes"}
+            </button>
+          </div>
+
+          {aliaddoConfigOpen && (
+            <div className="mt-2.5 grid gap-2.5 border-b border-white/[0.06] pb-3 sm:grid-cols-4">
+              <label>
+                <span className="mb-1 block text-[9px] font-bold text-dim uppercase">Cód. Egreso (Aliaddo)</span>
+                <input
+                  value={aliaddoEgresoCode}
+                  onChange={(e) => setAliaddoEgresoCode(e.target.value.toUpperCase())}
+                  placeholder="CE"
+                  maxLength={10}
+                  className="app-field h-7 w-full px-2 text-[10px] font-mono font-bold text-foreground"
+                />
+              </label>
+              <label>
+                <span className="mb-1 block text-[9px] font-bold text-dim uppercase">Cód. Ingreso (Aliaddo)</span>
+                <input
+                  value={aliaddoIngresoCode}
+                  onChange={(e) => setAliaddoIngresoCode(e.target.value.toUpperCase())}
+                  placeholder="CI"
+                  maxLength={10}
+                  className="app-field h-7 w-full px-2 text-[10px] font-mono font-bold text-foreground"
+                />
+              </label>
+              <label>
+                <span className="mb-1 block text-[9px] font-bold text-dim uppercase">Centro de Costo</span>
+                <input
+                  value={aliaddoCostCenter}
+                  onChange={(e) => setAliaddoCostCenter(e.target.value)}
+                  placeholder="Oficina Principal"
+                  className="app-field h-7 w-full px-2 text-[10px] text-foreground"
+                />
+              </label>
+              <label className="flex items-center gap-2 pt-4">
+                <input
+                  type="checkbox"
+                  checked={aliaddoStripDv}
+                  onChange={(e) => setAliaddoStripDv(e.target.checked)}
+                  className="size-3.5 rounded border-white/20 accent-[#176b50]"
+                />
+                <span className="text-[9px] text-muted">Limpiar NIT sin DV (ej. 900123456)</span>
+              </label>
+            </div>
+          )}
+
+          <div className="mt-2.5 space-y-1.5">
+            {aliaddoValidation.issues.map((issue, idx) => (
+              <div
+                key={idx}
+                className={`flex items-start gap-2 rounded-lg px-2.5 py-1.5 ${
+                  issue.type === "error"
+                    ? "border border-negative/20 bg-negative/10 text-negative"
+                    : issue.type === "warning"
+                    ? "border border-warning/20 bg-warning/10 text-warning"
+                    : "border border-positive/10 bg-positive/5 text-positive"
+                }`}
+              >
+                <span className="mt-0.5 shrink-0">
+                  {issue.type === "error" ? (
+                    <CircleAlert size={12} />
+                  ) : issue.type === "warning" ? (
+                    <AlertTriangle size={12} />
+                  ) : (
+                    <Check size={12} />
+                  )}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <span className="font-bold">{issue.title}: </span>
+                  <span>{issue.message}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="mt-2 flex flex-wrap gap-3 text-[9px] text-muted"><span>{plan.vouchers.length} comprobantes listos</span><span>{plan.excluded.length} movimientos excluidos (sin cuenta PUC o valor)</span><span>Débitos y créditos por comprobante balanceados: sí</span></div>
       {plan.excluded.length > 0 && <details className="mt-2 rounded-lg border border-warning/20 bg-warning/10 px-3 py-2 text-[9px] text-warning"><summary className="cursor-pointer font-semibold">Ver movimientos que no se exportarán</summary><div className="mt-2 max-h-28 overflow-auto">{plan.excluded.slice(0, 100).map((item, index) => <div key={`${item.description}-${index}`} className="flex justify-between gap-3 border-t border-warning/20 py-1"><span className="truncate">{item.description || "Sin descripción"}</span><span className="shrink-0">{item.reason}</span></div>)}{plan.excluded.length > 100 && <p>…y {plan.excluded.length - 100} más.</p>}</div></details>}
       {message && <div className="mt-2 flex items-center gap-2 rounded-lg bg-raised px-3 py-2 text-[10px] text-muted"><CircleAlert size={13}/>{message}</div>}
