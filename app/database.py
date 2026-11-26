@@ -482,6 +482,87 @@ def bulk_change_account(owner_id, statement_id: int, *, source_account: str, tar
     }
 
 
+def bulk_change_third_party(owner_id, statement_id: int, *, source_name: str, source_nit: str,
+                            target_name: str, target_nit: str, apply_to_all: bool = False):
+    """Replace the NIT/name of every movement matching the selected third party."""
+    source_name = (source_name or "").strip()
+    source_nit = (source_nit or "").strip()
+    target_name = (target_name or "").strip()
+    target_nit = (target_nit or "").strip()
+
+    if not target_nit:
+        raise ValueError("Debes indicar el NIT correcto.")
+    if len(re.sub(r"\D", "", target_nit)) < 5:
+        raise ValueError("El NIT correcto debe tener al menos 5 dígitos.")
+    if len(target_nit) > 30:
+        raise ValueError("El NIT correcto es demasiado largo.")
+    if not source_name and not source_nit:
+        raise ValueError("Selecciona el tercero que quieres corregir.")
+    if source_name.lower() == target_name.lower() and source_nit == target_nit:
+        raise ValueError("El NIT y el nombre son iguales a los actuales.")
+
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM fynconta.bank_statements WHERE owner_id=%s AND id=%s",
+            (owner_id, statement_id),
+        )
+        if not cur.fetchone():
+            return None
+
+        filters = []
+        params: list = []
+        if apply_to_all:
+            filters.append("s.owner_id=%s")
+            params.append(owner_id)
+        else:
+            filters.append("s.owner_id=%s AND s.id=%s")
+            params.extend([owner_id, statement_id])
+
+        if source_nit in {"", "__EMPTY__"}:
+            filters.append("(bm.third_party_id IS NULL OR TRIM(bm.third_party_id) = '')")
+        else:
+            filters.append("TRIM(bm.third_party_id) = TRIM(%s)")
+            params.append(source_nit)
+
+        if source_name:
+            filters.append("LOWER(TRIM(bm.third_party_name)) = LOWER(TRIM(%s))")
+            params.append(source_name)
+
+        assignments = ["third_party_id = %s"]
+        update_params: list = [target_nit]
+        if target_name:
+            assignments.append("third_party_name = %s")
+            update_params.append(target_name[:220])
+
+        cur.execute(
+            f"""UPDATE fynconta.bank_movements bm
+                SET {', '.join(assignments)}
+                FROM fynconta.bank_statements s
+                WHERE bm.statement_id = s.id AND {' AND '.join(filters)}""",
+            [*update_params, *params],
+        )
+        updated = cur.rowcount
+
+        if target_name:
+            cur.execute(
+                """INSERT INTO fynconta.third_parties
+                       (owner_id, identification_type, identification_number, legal_name, role, active)
+                   VALUES (%s, 'NIT', %s, %s, 'other', true)
+                   ON CONFLICT (owner_id, identification_type, identification_number)
+                   DO UPDATE SET legal_name = EXCLUDED.legal_name, active = true""",
+                (owner_id, target_nit, target_name[:220]),
+            )
+
+    return {
+        "updated": updated,
+        "source_name": source_name,
+        "source_nit": source_nit,
+        "target_name": target_name,
+        "target_nit": target_nit,
+        "apply_to_all": apply_to_all,
+    }
+
+
 def search_third_parties(owner_id, query: str):
     """Search third parties by NIT/cédula or name across third_parties table, merchants list, and movements."""
     query = (query or "").strip().lower()

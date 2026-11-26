@@ -105,6 +105,14 @@ class BulkAccountChangePayload(BaseModel):
     mark_as_reconciled: bool = True
 
 
+class BulkThirdPartyChangePayload(BaseModel):
+    source_name: str = ""
+    source_nit: str = ""
+    target_name: str = ""
+    target_nit: str
+    apply_to_all: bool = False
+
+
 @app.post("/auth/register")
 def register(payload: AuthPayload):
     email = payload.email.strip().lower()
@@ -405,6 +413,27 @@ def bulk_account_change(statement_id: int, payload: BulkAccountChangePayload, re
         raise HTTPException(422, str(error)) from error
     except (psycopg2.Error, RuntimeError, OSError) as error:
         raise HTTPException(503, "No se pudieron actualizar los movimientos.") from error
+    if result is None:
+        raise HTTPException(404, "Extracto no encontrado")
+    return result
+
+
+@app.post("/statements/{statement_id}/bulk-third-party-change")
+def bulk_third_party_change(statement_id: int, payload: BulkThirdPartyChangePayload, request: Request):
+    try:
+        result = database.bulk_change_third_party(
+            request.state.user_id,
+            statement_id,
+            source_name=payload.source_name,
+            source_nit=payload.source_nit,
+            target_name=payload.target_name,
+            target_nit=payload.target_nit,
+            apply_to_all=payload.apply_to_all,
+        )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except (psycopg2.Error, RuntimeError, OSError) as error:
+        raise HTTPException(503, "No se pudo actualizar el NIT del tercero.") from error
     if result is None:
         raise HTTPException(404, "Extracto no encontrado")
     return result

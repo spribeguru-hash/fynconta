@@ -10,6 +10,8 @@ import type { ExtractResult, Movement } from "@/lib/statement-types";
 type Props = { result: ExtractResult; onRefresh: (result: ExtractResult) => void };
 type Target = "aliaddo" | "siigo" | "worldoffice" | "helisa" | "universal";
 type PucAccount = { code: string; name: string; category: string; active: boolean; custom: boolean };
+type StatementThirdParty = { name: string; nit: string; count: number };
+const thirdPartyKey = (party: { name: string; nit: string }) => JSON.stringify([party.name, party.nit]);
 
 const software: Array<{ id: Target; name: string; description: string }> = [
   { id: "aliaddo", name: "ALIADDO", description: "Plantilla de asientos CI / CE" },
@@ -450,6 +452,15 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
   const [bulkSuccess, setBulkSuccess] = useState("");
   const [filterTableByAccount, setFilterTableByAccount] = useState(false);
 
+  // Estados para el reemplazo masivo de NIT / tercero
+  const [thirdPartySourceKey, setThirdPartySourceKey] = useState("");
+  const [thirdPartyTargetNit, setThirdPartyTargetNit] = useState("");
+  const [thirdPartyTargetName, setThirdPartyTargetName] = useState("");
+  const [thirdPartyApplyAll, setThirdPartyApplyAll] = useState(false);
+  const [thirdPartyBusy, setThirdPartyBusy] = useState(false);
+  const [thirdPartyError, setThirdPartyError] = useState("");
+  const [thirdPartySuccess, setThirdPartySuccess] = useState("");
+
   // Cuentas presentes en el extracto actual con su conteo de movimientos
   const accountsInStatement = useMemo(() => {
     const counts = new Map<string, { code: string; name: string; count: number }>();
@@ -483,6 +494,26 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
     }
     return list;
   }, [result.transactions, accounts]);
+
+  // Terceros presentes en el extracto actual (nombre + NIT + conteo)
+  const thirdPartiesInStatement = useMemo(() => {
+    const counts = new Map<string, StatementThirdParty>();
+    for (const row of result.transactions) {
+      const name = (row.third_party_name || "").trim();
+      const nit = (row.third_party_id || "").trim();
+      if (!name && !nit) continue;
+      const key = thirdPartyKey({ name, nit });
+      const item = counts.get(key);
+      if (item) item.count += 1;
+      else counts.set(key, { name, nit, count: 1 });
+    }
+    return Array.from(counts.values()).sort((a, b) => b.count - a.count || (a.name || "").localeCompare(b.name || ""));
+  }, [result.transactions]);
+
+  const selectedThirdParty = useMemo(
+    () => thirdPartiesInStatement.find((party) => thirdPartyKey(party) === thirdPartySourceKey) ?? null,
+    [thirdPartiesInStatement, thirdPartySourceKey],
+  );
 
   // Movimientos que coinciden con la cuenta de origen a filtrar
   const matchingMovementsCount = useMemo(() => {
@@ -804,6 +835,79 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
     setSelectedPartyId("");
     setPartySearch("");
     setBulkBusy(false);
+  }
+
+  function selectThirdPartySource(key: string) {
+    setThirdPartySourceKey(key);
+    const party = thirdPartiesInStatement.find((item) => thirdPartyKey(item) === key);
+    setThirdPartyTargetName(party?.name ?? "");
+    setThirdPartyTargetNit("");
+    setThirdPartyError("");
+    setThirdPartySuccess("");
+  }
+
+  async function executeThirdPartyChange() {
+    const party = selectedThirdParty;
+    if (!party) {
+      setThirdPartyError("Selecciona el tercero que quieres corregir.");
+      return;
+    }
+
+    const targetNit = thirdPartyTargetNit.trim();
+    const targetName = thirdPartyTargetName.trim() || party.name;
+    if (!targetNit) {
+      setThirdPartyError("Ingresa el NIT correcto de Aliaddo.");
+      return;
+    }
+    if (targetNit.replace(/\D/g, "").length < 5) {
+      setThirdPartyError("El NIT correcto debe tener al menos 5 dígitos.");
+      return;
+    }
+    if (targetNit === party.nit && targetName === party.name) {
+      setThirdPartyError("El NIT y el nombre no cambiaron.");
+      return;
+    }
+    if (!statementId) {
+      setThirdPartyError("Guarda el extracto antes de cambiar el NIT.");
+      return;
+    }
+
+    setThirdPartyBusy(true);
+    setThirdPartyError("");
+    setThirdPartySuccess("");
+
+    const normalize = (value: string | undefined) => (value || "").trim().toLowerCase();
+    const newTx = result.transactions.map((tx) => {
+      const matches = normalize(tx.third_party_name) === normalize(party.name)
+        && (tx.third_party_id || "").trim() === party.nit;
+      return matches ? { ...tx, third_party_id: targetNit, third_party_name: targetName } : tx;
+    });
+    onRefresh({ ...result, transactions: newTx });
+
+    try {
+      const response = await fetch(`/api/statements/${statementId}/bulk-third-party-change`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_name: party.name,
+          source_nit: party.nit,
+          target_name: targetName,
+          target_nit: targetNit,
+          apply_to_all: thirdPartyApplyAll,
+        }),
+      });
+      if (!response.ok) throw new Error(await apiError(response));
+      const data = await response.json();
+      setThirdPartySuccess(`Se cambió el NIT de ${data.updated ?? party.count} movimiento(s)${thirdPartyApplyAll ? " en todos tus extractos" : ""}.`);
+      setThirdPartySourceKey("");
+      setThirdPartyTargetNit("");
+      setThirdPartyTargetName("");
+    } catch (error) {
+      onRefresh(result);
+      setThirdPartyError(error instanceof Error ? error.message : "No se pudo cambiar el NIT.");
+    } finally {
+      setThirdPartyBusy(false);
+    }
   }
 
   async function exportExcel() {
@@ -1201,6 +1305,118 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
       )}
     </section>
 
+    <section className="app-card p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <div className="grid size-7 place-items-center rounded-lg bg-accent/20 text-accent">
+            <UserCheck size={15} />
+          </div>
+          <div>
+            <h2 className="text-[13px] font-bold text-foreground">Reemplazo de NIT / tercero</h2>
+            <p className="mt-1 text-[10px] text-muted">Cambia el NIT que asignó la app por el NIT real que está creado en Aliaddo. Se actualizan todos los movimientos de ese tercero.</p>
+          </div>
+        </div>
+        {selectedThirdParty && (
+          <span className="rounded-full bg-accent/15 px-2.5 py-1 text-[10px] font-bold text-accent">
+            {selectedThirdParty.count} movimiento{selectedThirdParty.count === 1 ? "" : "s"}
+          </span>
+        )}
+      </div>
+
+      {thirdPartiesInStatement.length === 0 ? (
+        <p className="mt-4 rounded-lg border border-white/[0.08] bg-surface px-3 py-2 text-[10px] text-muted">Este extracto no tiene terceros con nombre o NIT para reemplazar.</p>
+      ) : (
+        <>
+          <div className="mt-4 grid gap-3.5 lg:grid-cols-3">
+            <div className="space-y-1.5">
+              <label className="block text-[10px] font-bold uppercase tracking-wide text-dim">1. Tercero actual (NIT que puso la app)</label>
+              <select
+                value={thirdPartySourceKey}
+                onChange={(event) => selectThirdPartySource(event.target.value)}
+                className="app-field h-9 w-full px-3 text-[11px] font-semibold text-foreground focus:border-accent"
+              >
+                <option value="">Selecciona un tercero…</option>
+                {thirdPartiesInStatement.map((party) => (
+                  <option key={thirdPartyKey(party)} value={thirdPartyKey(party)}>
+                    {party.name || "(Sin nombre)"} — {party.nit || "Sin NIT"} ({party.count})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-[10px] font-bold uppercase tracking-wide text-dim">2. NIT correcto (Aliaddo)</label>
+              <input
+                value={thirdPartyTargetNit}
+                onChange={(event) => {
+                  setThirdPartyTargetNit(event.target.value);
+                  setThirdPartyError("");
+                  setThirdPartySuccess("");
+                }}
+                placeholder="Ej. 900123456"
+                maxLength={30}
+                inputMode="numeric"
+                className="app-field h-9 w-full px-3 font-mono text-[11px] font-semibold text-accent focus:border-accent"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-[10px] font-bold uppercase tracking-wide text-dim">3. Nombre en Aliaddo (opcional)</label>
+              <input
+                value={thirdPartyTargetName}
+                onChange={(event) => {
+                  setThirdPartyTargetName(event.target.value);
+                  setThirdPartyError("");
+                  setThirdPartySuccess("");
+                }}
+                placeholder="Razón social"
+                maxLength={220}
+                className="app-field h-9 w-full px-3 text-[11px] text-foreground focus:border-accent"
+              />
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
+            <label className="flex items-center gap-2 text-[10px] text-muted">
+              <input
+                type="checkbox"
+                checked={thirdPartyApplyAll}
+                onChange={(event) => setThirdPartyApplyAll(event.target.checked)}
+                className="size-3.5 rounded border-white/20 accent-[#176b50]"
+              />
+              Aplicar también a todos mis extractos
+            </label>
+            <button
+              type="button"
+              onClick={() => void executeThirdPartyChange()}
+              disabled={thirdPartyBusy || !selectedThirdParty || !thirdPartyTargetNit.trim() || !statementId}
+              className="app-button-primary h-9 px-4 text-[11px] font-bold shadow-md disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {thirdPartyBusy ? (
+                <>
+                  <LoaderCircle size={14} className="animate-spin" /> Cambiando…
+                </>
+              ) : (
+                <>
+                  <Check size={14} /> Cambiar NIT
+                </>
+              )}
+            </button>
+          </div>
+        </>
+      )}
+
+      {thirdPartyError && (
+        <div className="mt-3 flex items-center gap-2 rounded-lg border border-negative/20 bg-negative/10 px-3 py-2 text-[10px] font-medium text-negative">
+          <CircleAlert size={13} /> {thirdPartyError}
+        </div>
+      )}
+
+      {thirdPartySuccess && (
+        <div className="mt-3 flex items-center gap-2 rounded-lg border border-positive/20 bg-positive/10 px-3 py-2 text-[10px] font-medium text-positive">
+          <Check size={13} /> {thirdPartySuccess}
+        </div>
+      )}
+    </section>
+
     <section id="movimientos" className="overflow-hidden app-card">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-raised px-4 py-3"><div><h2 className="text-[13px] font-bold text-foreground">Movimientos clasificados</h2><p className="mt-1 text-[10px] text-muted">{result.transactions.filter((row) => row.status === "conciliado").length} de {result.transactions.length} conciliados · cambia la cuenta PUC y el tercero antes de exportar.</p></div><div className="flex flex-wrap gap-2"><label className="relative"><Search size={13} className="absolute left-2.5 top-2.5 text-dim"/><input value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} placeholder="Buscar movimiento" className="h-8 w-48 rounded-lg border border-white/[0.08] bg-surface pl-8 pr-2 text-[9px] outline-none focus:border-[#8ebca3]"/></label><button onClick={() => exportRawCsv(result)} className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.10] px-2.5 text-[9px] font-semibold text-muted"><ArrowDownToLine size={12}/>CSV</button><button onClick={() => void exportRawXlsx(result)} className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.10] px-2.5 text-[9px] font-semibold text-muted"><FileSpreadsheet size={12}/>Excel detallado</button></div></div>
       <div className="overflow-x-auto"><table className="app-table min-w-[1180px]"><thead><tr className="bg-raised text-[9px] font-bold uppercase tracking-wide text-dim"><th className="px-3 py-2">Fecha / descripción</th><th className="px-3 py-2 text-right">Débito</th><th className="px-3 py-2 text-right">Crédito</th><th className="px-3 py-2">Cuenta PUC</th><th className="px-3 py-2">Tercero</th><th className="px-3 py-2">Estado</th><th className="px-3 py-2">Acción</th></tr></thead><tbody className="divide-y divide-white/[0.05]">
@@ -1226,7 +1442,7 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
             </select>
             {row.notes && <div className="mt-1 max-w-[230px] text-[8px] text-warning">{row.notes}</div>}
           </td>
-          <td className="min-w-[220px] px-3 py-2"><details><summary className="max-w-[210px] cursor-pointer truncate text-[9px] text-muted">{row.third_party_name || row.third_party_id || "Editar tercero"}</summary><form onSubmit={(event) => void saveThirdParty(event, row)} className="mt-1 space-y-1"><input name="name" defaultValue={row.third_party_name ?? ""} placeholder="Nombre / razón social" className="h-7 w-full rounded border border-white/[0.10] px-2 text-[9px]"/><input name="identification" defaultValue={row.third_party_id ?? ""} placeholder="NIT / identificación" className="h-7 w-full rounded border border-white/[0.10] px-2 text-[9px]"/><button disabled={Boolean(busy)} className="app-button-primary min-h-7 rounded-lg px-2 text-[8px]">Guardar tercero</button></form></details></td>
+          <td className="min-w-[220px] px-3 py-2"><details><summary className="max-w-[210px] cursor-pointer truncate text-[9px] text-muted" title={`${row.third_party_name || "Sin nombre"} · ${row.third_party_id || "Sin NIT"}`}>{row.third_party_name || "Sin nombre"}{row.third_party_id ? ` · ${row.third_party_id}` : " · Sin NIT"}</summary><form onSubmit={(event) => void saveThirdParty(event, row)} className="mt-1 space-y-1"><input name="name" defaultValue={row.third_party_name ?? ""} placeholder="Nombre / razón social" className="h-7 w-full rounded border border-white/[0.10] px-2 text-[9px]"/><input name="identification" defaultValue={row.third_party_id ?? ""} placeholder="NIT / identificación" className="h-7 w-full rounded border border-white/[0.10] px-2 text-[9px]"/><button disabled={Boolean(busy)} className="app-button-primary min-h-7 rounded-lg px-2 text-[8px]">Guardar tercero</button></form></details></td>
           <td className="px-3 py-2"><span className={`rounded-full px-2 py-1 text-[8px] font-bold ${row.status === "conciliado" ? "bg-accent/10 text-accent" : row.status === "clasificado" ? "bg-info/10 text-info" : "bg-warning/10 text-warning"}`}>{row.status === "conciliado" ? "Conciliado" : row.status === "clasificado" ? "Clasificado" : "Pendiente"}</span></td>
           <td className="px-3 py-2"><button onClick={() => void setStatus(row)} disabled={Boolean(busy)} className="app-button-secondary h-7 min-h-7 px-2 text-[8px] disabled:opacity-45">{busy === `status-${row.id}` ? <LoaderCircle size={11} className="animate-spin"/> : row.status === "conciliado" ? <RotateCcw size={11}/> : <Check size={11}/>} {row.status === "conciliado" ? "Reabrir" : "Conciliar"}</button></td>
         </tr>)}
