@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { ChangeEvent, DragEvent, useEffect, useRef, useState } from "react";
 import type { Bank, ExtractResult } from "@/lib/statement-types";
-import { StatementWorkflow } from "./statement-workflow";
+import { formatDate, StatementWorkflow } from "./statement-workflow";
 type StatementListItem = { id: number; bank: Bank; source_filename: string; customer_name: string | null; period_start: string | null; period_end: string | null; movement_count: number };
 
 const banks: { id: Bank; label: string; monogram: string; tone: string }[] = [
@@ -18,6 +18,11 @@ const banks: { id: Bank; label: string; monogram: string; tone: string }[] = [
 ];
 const money = (value: number | null | undefined) => value == null ? "—" : new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
 const bankLabel = (id: Bank) => banks.find((bank) => bank.id === id)?.label ?? id;
+const dateLabels = new Set(["Desde", "Hasta", "Fecha de corte", "Pagos de intereses desde"]);
+const formatPanelValue = (label: string, value: string) => {
+  if (dateLabels.has(label)) return formatDate(value) || value;
+  return value.replace(/(\d{4})[/-](\d{1,2})[/-](\d{1,2})/g, (match, year, month, day) => formatDate(`${year}-${month}-${day}`) || match);
+};
 
 export default function Home() {
   const router = useRouter();
@@ -145,7 +150,7 @@ export default function Home() {
 
         {(history.length > 0 || historyError) && <section id="historial" className="app-card mb-3 flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
           <div><div className="text-[10px] font-bold text-foreground">Extractos guardados</div><div className="mt-0.5 text-[9px] text-dim">{historyError || `${history.length} extracto${history.length === 1 ? "" : "s"} en PostgreSQL`}</div></div>
-          {history.length > 0 && <select defaultValue="" onChange={(e) => void openSavedStatement(e.target.value)} className="h-9 min-w-56 max-w-full rounded-lg border border-white/[0.08] bg-surface px-3 text-[10px] text-foreground"><option value="">Abrir un extracto anterior…</option>{history.map((item) => <option key={item.id} value={item.id}>{bankLabel(item.bank)} · {item.customer_name || "Sin titular"} · {item.period_start ?? "Sin período"} · {item.movement_count} movimientos</option>)}</select>}
+          {history.length > 0 && <select defaultValue="" onChange={(e) => void openSavedStatement(e.target.value)} className="h-9 min-w-56 max-w-full rounded-lg border border-white/[0.08] bg-surface px-3 text-[10px] text-foreground"><option value="">Abrir un extracto anterior…</option>{history.map((item) => <option key={item.id} value={item.id}>{bankLabel(item.bank)} · {item.customer_name || "Sin titular"} · {formatDate(item.period_start) || "Sin período"} · {item.movement_count} movimientos</option>)}</select>}
         </section>}
 
         <section className="mb-4 grid gap-3 app-card p-3 shadow-[0_1px_2px_rgba(20,40,30,.025)] md:grid-cols-[220px_minmax(0,1fr)_190px] md:items-center md:p-4">
@@ -171,7 +176,7 @@ export default function Home() {
           <section className="mb-4 grid gap-3 md:grid-cols-2">
             {result.presentation.header_panels.map((panel, index) => <article key={`${panel.title}-${index}`} className="overflow-hidden app-card">
               <div className="flex items-center gap-2.5 border-b border-white/[0.06] bg-raised px-4 py-3"><span className="grid size-7 place-items-center rounded-lg bg-accent/10 text-accent">{index === 0 ? <Building2 size={15} /> : <Wallet size={15} />}</span><h2 className="text-[12px] font-bold text-foreground">{panel.title}</h2></div>
-              <div className="px-4 py-1">{panel.rows.filter((row) => row.value).map((row, rowIndex) => <div key={`${row.label}-${rowIndex}`} className="grid grid-cols-[minmax(100px,.8fr)_minmax(0,1.2fr)] items-start gap-3 border-b border-white/[0.05] py-2 last:border-0"><span className="text-[10px] font-semibold text-muted">{row.label}</span><span className="min-w-0 break-words text-right text-[11px] font-semibold text-foreground" title={row.value}>{row.value}</span></div>)}</div>
+              <div className="px-4 py-1">{panel.rows.filter((row) => row.value).map((row, rowIndex) => <div key={`${row.label}-${rowIndex}`} className="grid grid-cols-[minmax(100px,.8fr)_minmax(0,1.2fr)] items-start gap-3 border-b border-white/[0.05] py-2 last:border-0"><span className="text-[10px] font-semibold text-muted">{row.label}</span><span className="min-w-0 break-words text-right text-[11px] font-semibold text-foreground" title={formatPanelValue(row.label, row.value)}>{formatPanelValue(row.label, row.value)}</span></div>)}</div>
             </article>)}
           </section>
 

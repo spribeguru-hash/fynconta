@@ -33,10 +33,17 @@ const bankNits: Record<string, string> = { bbva: "860003020", bancolombia: "8909
 const bankNames: Record<string, string> = { bbva: "BBVA", bancolombia: "Bancolombia", nequi: "Nequi" };
 const cents = (value: string | number | null | undefined) => Math.round((Number(value) || 0) * 100);
 const money = (value: number) => new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
-const formatDate = (value: string | null | undefined, periodStart?: string, periodEnd?: string) => {
+const pad2 = (value: number) => String(value).padStart(2, "0");
+export const formatDate = (value: string | null | undefined, periodStart?: string, periodEnd?: string) => {
   const raw = (value ?? "").trim();
-  const iso = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (iso) return `${iso[3].padStart(2, "0")}/${iso[2].padStart(2, "0")}/${iso[1]}`;
+  const iso = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\D|$)/);
+  if (iso) {
+    const year = Number(iso[1]);
+    const month = Number(iso[2]);
+    const day = Number(iso[3]);
+    if (!year || month < 1 || month > 12 || day < 1 || day > new Date(year, month, 0).getDate()) return "";
+    return `${pad2(day)}/${pad2(month)}/${year}`;
+  }
 
   const local = raw.match(/^(\d{1,2})[/.\-](\d{1,2})(?:[/.\-](\d{2,4}))?$/);
   if (!local) return "";
@@ -50,27 +57,7 @@ const formatDate = (value: string | null | undefined, periodStart?: string, peri
   const startMonth = Number(startText.match(/^\d{4}[-/](\d{1,2})[-/]/)?.[1] ?? startText.match(/^\d{1,2}[-/](\d{1,2})[-/]\d{4}$/)?.[1]);
   if (!local[3] && startYear && endYear > startYear && month < startMonth) year = endYear;
   if (!year || month < 1 || month > 12 || day < 1 || day > new Date(year, month, 0).getDate()) return "";
-  return `${String(day).padStart(2, "0")}/${String(month).padStart(2, "0")}/${year}`;
-};
-
-export const formatIsoDate = (value: string | null | undefined, periodStart?: string, periodEnd?: string) => {
-  const raw = (value ?? "").trim();
-  const iso = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
-  if (iso) return `${iso[1]}-${iso[2].padStart(2, "0")}-${iso[3].padStart(2, "0")}`;
-
-  const local = raw.match(/^(\d{1,2})[/.\-](\d{1,2})(?:[/.\-](\d{2,4}))?$/);
-  if (!local) return "";
-  const day = Number(local[1]);
-  const month = Number(local[2]);
-  let year = local[3] ? Number(local[3]) : Number((periodStart ?? periodEnd ?? "").match(/(?:^|\D)(\d{4})(?:\D|$)/)?.[1]);
-  if (year > 0 && year < 100) year += year < 50 ? 2000 : 1900;
-  const startYear = Number((periodStart ?? "").match(/(?:^|\D)(\d{4})(?:\D|$)/)?.[1]);
-  const endYear = Number((periodEnd ?? "").match(/(?:^|\D)(\d{4})(?:\D|$)/)?.[1]);
-  const startText = periodStart ?? "";
-  const startMonth = Number(startText.match(/^\d{4}[-/](\d{1,2})[-/]/)?.[1] ?? startText.match(/^\d{1,2}[-/](\d{1,2})[-/]\d{4}$/)?.[1]);
-  if (!local[3] && startYear && endYear > startYear && month < startMonth) year = endYear;
-  if (!year || month < 1 || month > 12 || day < 1 || day > new Date(year, month, 0).getDate()) return "";
-  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  return `${pad2(day)}/${pad2(month)}/${year}`;
 };
 
 export const cleanNit = (val: string | null | undefined, stripDv = true) => {
@@ -173,7 +160,7 @@ function downloadBlob(name: string, blob: Blob) {
 
 function exportRawCsv(result: ExtractResult) {
   const headers = ["Fecha", "Descripción", "Sucursal", "Documento", "Débito", "Crédito", "Saldo", "Cuenta PUC", "Tercero", "Estado"];
-  const rows = result.transactions.map((row) => [row.date, row.description, row.branch ?? "", row.document ?? "", row.debit ? -Math.abs(row.debit) : 0, row.credit ? Math.abs(row.credit) : 0, row.balance ?? "", row.puc_account ?? "", row.third_party_name ?? "", row.status ?? ""]);
+  const rows = result.transactions.map((row) => [formatDate(row.date, result.header.period_start, result.header.period_end) || row.date, row.description, row.branch ?? "", row.document ?? "", row.debit ? -Math.abs(row.debit) : 0, row.credit ? Math.abs(row.credit) : 0, row.balance ?? "", row.puc_account ?? "", row.third_party_name ?? "", row.status ?? ""]);
   const csv = [headers, ...rows].map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(",")).join("\r\n");
   downloadBlob("fynconta-movimientos.csv", new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }));
 }
@@ -184,7 +171,7 @@ async function exportRawXlsx(result: ExtractResult) {
   const sheet = wb.addWorksheet("Movimientos", { views: [{ state: "frozen", ySplit: 1 }] });
   sheet.addRow(["Fecha", "Descripción", "Sucursal", "Documento", "Débito", "Crédito", "Saldo", "Cuenta PUC", "Nombre cuenta", "Tercero", "NIT / Identificación", "Categoría", "Estado"]);
   [14, 48, 22, 18, 16, 16, 16, 16, 34, 32, 20, 24, 16].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
-  for (const row of result.transactions) sheet.addRow([row.date, row.description, row.branch ?? "", row.document ?? "", row.debit ? -Math.abs(row.debit) : 0, row.credit ? Math.abs(row.credit) : 0, row.balance ?? "", row.puc_account ?? "", row.puc_name ?? "", row.third_party_name ?? "", row.third_party_id ?? "", row.category ?? "", row.status ?? ""]);
+  for (const row of result.transactions) sheet.addRow([formatDate(row.date, result.header.period_start, result.header.period_end) || row.date, row.description, row.branch ?? "", row.document ?? "", row.debit ? -Math.abs(row.debit) : 0, row.credit ? Math.abs(row.credit) : 0, row.balance ?? "", row.puc_account ?? "", row.puc_name ?? "", row.third_party_name ?? "", row.third_party_id ?? "", row.category ?? "", row.status ?? ""]);
   setHeader(sheet, "FF176B50");
   sheet.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
   for (let row = 2; row <= sheet.rowCount; row++) for (const column of [5, 6, 7]) sheet.getCell(row, column).numFmt = '"$" #,##0.00;[Red]-"$" #,##0.00;–';
@@ -221,7 +208,7 @@ async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target
     [14, 18, 14, 16, 28, 20, 30, 18, 18, 38, 18].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
     for (const voucher of vouchers) for (const line of voucher.lines) sheet.addRow([voucher.number, voucher.type === "CI" ? "Comprobante de Ingreso (CI)" : "Comprobante de Egreso (CE)", voucherDate(voucher.date), line.code, line.name, line.nit, line.thirdParty, line.debit ? line.debit / 100 : 0, line.credit ? line.credit / 100 : 0, line.description, "Oficina Principal"]);
   } else {
-    // Plantilla ALIADDO: Estricta en partida doble, fechas YYYY-MM-DD y valores limpios
+    // Plantilla ALIADDO: Estricta en partida doble, fechas DD/MM/YYYY (día/mes/año) y valores limpios
     const egreso = aliaddoConfig?.egresoCode?.trim() || "CE";
     const ingreso = aliaddoConfig?.ingresoCode?.trim() || "CI";
     const costCenter = aliaddoConfig?.costCenter?.trim() || "Oficina Principal";
@@ -231,7 +218,7 @@ async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target
     [14, 12, 14, 16, 16, 22, 20, 16, 16, 12, 32, 36].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
     for (const voucher of vouchers) {
       const docType = voucher.type === "CE" ? egreso : ingreso;
-      const isoDate = formatIsoDate(voucher.date, result.header.period_start, result.header.period_end);
+      const displayDate = voucherDate(voucher.date);
       for (const line of voucher.lines) {
         const contactNit = cleanNit(line.nit, stripDv);
         const debitVal = line.debit > 0 ? Number((line.debit / 100).toFixed(2)) : "";
@@ -239,8 +226,8 @@ async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target
         sheet.addRow([
           docType,
           voucher.number,
-          isoDate,
-          isoDate,
+          displayDate,
+          displayDate,
           line.code,
           contactNit,
           costCenter,
@@ -255,8 +242,10 @@ async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target
   }
   setHeader(sheet, target === "siigo" ? "FFE0F2FE" : target === "worldoffice" ? "FFF3E8FF" : target === "helisa" ? "FFFEF3C7" : "FFDCFCE7");
   if (target === "aliaddo") {
-    // Formato numérico limpio para Aliaddo sin símbolos de moneda
+    // Formato numérico limpio para Aliaddo sin símbolos de moneda; fechas como texto DD/MM/YYYY
     for (let row = 2; row <= sheet.rowCount; row++) {
+      sheet.getCell(row, 3).numFmt = "@";
+      sheet.getCell(row, 4).numFmt = "@";
       sheet.getCell(row, 8).numFmt = "0.00;[Red]-0.00;–";
       sheet.getCell(row, 9).numFmt = "0.00;[Red]-0.00;–";
     }
@@ -273,7 +262,7 @@ async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target
     ["Banco", bankNames[result.bank] ?? result.bank],
     ["Número de cuenta", result.header.account ?? "—"],
     ["Titular", result.header.customer ?? "—"],
-    ["Periodo", `${result.header.period_start ?? "—"} al ${result.header.period_end ?? "—"}`],
+    ["Periodo", `${voucherDate(result.header.period_start ?? "") || "—"} al ${voucherDate(result.header.period_end ?? "") || "—"}`],
     ["Saldo anterior", result.summary["saldo anterior"] ?? 0, true],
     ["Total abonos", result.summary["total abonos"] ?? 0, true],
     ["Intereses recibidos", result.summary["intereses recibidos"] ?? 0, true],
@@ -385,11 +374,11 @@ function validateAliaddoExport(
     });
   }
 
-  // 4. Fechas YYYY-MM-DD
+  // 4. Fechas DD/MM/YYYY (día/mes/año)
   let invalidDateCount = 0;
   for (const v of vouchers) {
-    const d = formatIsoDate(v.date, result.header.period_start, result.header.period_end);
-    if (!d || !/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+    const d = formatDate(v.date, result.header.period_start, result.header.period_end);
+    if (!d || !/^\d{2}\/\d{2}\/\d{4}$/.test(d)) {
       invalidDateCount++;
     }
   }
@@ -398,13 +387,13 @@ function validateAliaddoExport(
     issues.push({
       type: "error",
       title: "Formato de fechas",
-      message: `Hay ${invalidDateCount} comprobante(s) con fechas inválidas. Aliaddo exige estrictamente formato YYYY-MM-DD.`,
+      message: `Hay ${invalidDateCount} comprobante(s) con fechas inválidas. Aliaddo exige el formato DD/MM/YYYY (día/mes/año).`,
     });
   } else {
     issues.push({
       type: "success",
       title: "Formato de fechas",
-      message: "Todas las fechas estructuradas estrictamente en formato YYYY-MM-DD.",
+      message: "Todas las fechas están en formato DD/MM/YYYY (día/mes/año).",
     });
   }
 
@@ -988,7 +977,7 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
               </span>
               <div>
                 <span className="font-bold text-foreground">Reglas técnicas para Aliaddo (Validación previa)</span>
-                <span className="ml-2 text-[9px] text-muted">Partida doble, cuentas auxiliares, NITs y fechas YYYY-MM-DD</span>
+                <span className="ml-2 text-[9px] text-muted">Partida doble, cuentas auxiliares, NITs y fechas DD/MM/YYYY</span>
               </div>
             </div>
             <button
@@ -1420,7 +1409,7 @@ export function StatementWorkflow({ result, onRefresh }: Props) {
     <section id="movimientos" className="overflow-hidden app-card">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-raised px-4 py-3"><div><h2 className="text-[13px] font-bold text-foreground">Movimientos clasificados</h2><p className="mt-1 text-[10px] text-muted">{result.transactions.filter((row) => row.status === "conciliado").length} de {result.transactions.length} conciliados · cambia la cuenta PUC y el tercero antes de exportar.</p></div><div className="flex flex-wrap gap-2"><label className="relative"><Search size={13} className="absolute left-2.5 top-2.5 text-dim"/><input value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} placeholder="Buscar movimiento" className="h-8 w-48 rounded-lg border border-white/[0.08] bg-surface pl-8 pr-2 text-[9px] outline-none focus:border-[#8ebca3]"/></label><button onClick={() => exportRawCsv(result)} className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.10] px-2.5 text-[9px] font-semibold text-muted"><ArrowDownToLine size={12}/>CSV</button><button onClick={() => void exportRawXlsx(result)} className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.10] px-2.5 text-[9px] font-semibold text-muted"><FileSpreadsheet size={12}/>Excel detallado</button></div></div>
       <div className="overflow-x-auto"><table className="app-table min-w-[1180px]"><thead><tr className="bg-raised text-[9px] font-bold uppercase tracking-wide text-dim"><th className="px-3 py-2">Fecha / descripción</th><th className="px-3 py-2 text-right">Débito</th><th className="px-3 py-2 text-right">Crédito</th><th className="px-3 py-2">Cuenta PUC</th><th className="px-3 py-2">Tercero</th><th className="px-3 py-2">Estado</th><th className="px-3 py-2">Acción</th></tr></thead><tbody className="divide-y divide-white/[0.05]">
-        {shown.map((row, index) => <tr key={row.id ?? `${row.date}-${row.description}-${index}`} className="align-top even:bg-raised"><td className="max-w-[330px] px-3 py-2.5"><div className="text-[9px] text-dim">{row.date}</div><div className="mt-0.5 truncate text-[10px] font-semibold text-foreground" title={row.description}>{row.description}</div><div className="text-[8px] text-dim">{row.category} · confianza {row.confidence ?? 0}%{row.document ? ` · Ref. ${row.document}` : ""}</div></td><td className="px-3 py-2.5 text-right text-[10px] tabular-nums text-negative">{row.debit ? money(Math.abs(row.debit)) : "—"}</td><td className="px-3 py-2.5 text-right text-[10px] tabular-nums text-positive">{row.credit ? money(Math.abs(row.credit)) : "—"}</td>
+        {shown.map((row, index) => <tr key={row.id ?? `${row.date}-${row.description}-${index}`} className="align-top even:bg-raised"><td className="max-w-[330px] px-3 py-2.5"><div className="text-[9px] text-dim">{formatDate(row.date, result.header.period_start, result.header.period_end) || row.date}</div><div className="mt-0.5 truncate text-[10px] font-semibold text-foreground" title={row.description}>{row.description}</div><div className="text-[8px] text-dim">{row.category} · confianza {row.confidence ?? 0}%{row.document ? ` · Ref. ${row.document}` : ""}</div></td><td className="px-3 py-2.5 text-right text-[10px] tabular-nums text-negative">{row.debit ? money(Math.abs(row.debit)) : "—"}</td><td className="px-3 py-2.5 text-right text-[10px] tabular-nums text-positive">{row.credit ? money(Math.abs(row.credit)) : "—"}</td>
           <td className="px-3 py-2">
             <select
               disabled={Boolean(busy)}
