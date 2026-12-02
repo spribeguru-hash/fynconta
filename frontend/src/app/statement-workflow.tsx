@@ -263,6 +263,8 @@ async function createWorkbook(result: ExtractResult, vouchers: Voucher[], target
     ["Número de cuenta", result.header.account ?? "—"],
     ["Titular", result.header.customer ?? "—"],
     ["Periodo", `${voucherDate(result.header.period_start ?? "") || "—"} al ${voucherDate(result.header.period_end ?? "") || "—"}`],
+    ["Formato de fechas", "DD/MM/YYYY (día/mes/año)"],
+    ["Generado", new Date().toLocaleString("es-CO", { dateStyle: "short", timeStyle: "short" })],
     ["Saldo anterior", result.summary["saldo anterior"] ?? 0, true],
     ["Total abonos", result.summary["total abonos"] ?? 0, true],
     ["Intereses recibidos", result.summary["intereses recibidos"] ?? 0, true],
